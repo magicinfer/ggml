@@ -413,14 +413,16 @@ bool ggml_allspark_supports_get_rows(const ggml_tensor * dst);
 bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks SET_ROWS scalar tensor metadata for ACLIB submission.
+ * @brief Checks scalar SET_ROWS and F32 updates into Q4_0 or Q8_0 rows.
+ *
  * @param dst The output node and its update, index and destination sources.
- * @return True when the scalar path can be represented.
+ * @return True for supported conversions and layouts.
  */
 bool ggml_allspark_supports_set_rows(const ggml_tensor * dst);
 
 /**
  * @brief Enqueues in-place row updates and needed conversions.
+ *
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The SET_ROWS node and its sources.
  * @return True when all operations are submitted.
