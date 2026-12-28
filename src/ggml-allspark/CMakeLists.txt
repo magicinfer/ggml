@@ -73,8 +73,8 @@ function(ggml_allspark_check_sdk)
             rtDeviceProp props{};
             rtGetDeviceProperties(&props, 0);
             rtSetDevice(0);
-            size_t free = 0, total = 0;
-            rtMemGetInfo(&free, &total);
+            rtNpuMemInfo memory{};
+            rtNpuMemGetInfo(&memory);
             rtStream_t stream = nullptr;
             rtStreamCreate(&stream);
             rtStreamSynchronize(stream);
@@ -123,6 +123,7 @@ ggml_add_backend_library(ggml-allspark
     op_tensor.h
     allspark_ops.cpp
     allspark_ops.h
+    sim-memory.h
     common.h)
 
 target_compile_features(ggml-allspark PRIVATE cxx_std_17)

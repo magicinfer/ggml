@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-allspark/allspark_ops.h"
+#include "ggml-allspark/sim-memory.h"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,56 @@
 static void print_test(ggml_backend_dev_t dev, const char * test, const char * status) {
     printf("AllSpark backend: test=%s backend=%s device=%s %s\n", test, ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), status);
     fflush(stdout);
+}
+
+static bool test_device_memory(ggml_backend_dev_t dev) {
+    using namespace ggml_allspark;
+    std::istringstream host("MemTotal: 16384 kB\nMemFree: 1 kB\nMemAvailable: 12288 kB\n");
+    std::istringstream missing("MemTotal: 16384 kB\n");
+    constexpr size_t mib = 1024 * 1024;
+    auto info = host_memory(host);
+    if (info.total != 16 * mib || info.free != 12 * mib || host_memory(missing).total != 0) {
+        return false;
+    }
+    info.constrain(10 * mib, 9 * mib);
+    info.constrain(8 * mib, 2 * mib);
+    if (info.total != 8 * mib || info.free != mib) {
+        return false;
+    }
+    info.constrain(8 * mib, 9 * mib);
+    if (info.free != 0 || sim_memory(0, 0, "32x").total != 0) {
+        return false;
+    }
+
+    size_t free, total;
+    ggml_backend_dev_memory(dev, &free, &total);
+    if (!total || free > total) {
+        return false;
+    }
+    rtNpuMemInfo native{};
+    const auto status = rtNpuMemGetInfo(&native);
+    if (status == rtSuccess) {
+        return total == native.npuTotal;
+    }
+    if (status != rtErrorNotYetImplemented) {
+        return false;
+    }
+
+    // A small cap makes the buffer delta independent of other host processes.
+    const char * cap = "GGML_ALLSPARK_SIM_MEMORY_MIB";
+    const char * previous = std::getenv(cap);
+    const bool had_cap = previous != nullptr;
+    const std::string saved = had_cap ? previous : "";
+    if (setenv(cap, "8", 1) != 0) {
+        return false;
+    }
+    ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), 2 * mib));
+    ggml_backend_dev_memory(dev, &free, &total);
+    bool ok = buffer && total == 8 * mib && free == 6 * mib;
+    buffer.reset();
+    ggml_backend_dev_memory(dev, &free, &total);
+    const int restored = had_cap ? setenv(cap, saved.c_str(), 1) : unsetenv(cap);
+    return restored == 0 && ok && total == 8 * mib && free == total;
 }
 
 struct test_graph {
@@ -989,6 +1040,12 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "AllSpark backend: missing device\n");
         return 1;
     }
+    print_test(dev, "device-memory", "begin");
+    if (!test_device_memory(dev)) {
+        print_test(dev, "device-memory", "failed");
+        return 1;
+    }
+    print_test(dev, "device-memory", "passed");
     for (const char * name : { "layout", "storage", "unsupported", "overlap", "synchronize", "async-copy" }) {
         if (!test_fatal_case(argv[0], name)) {
             fprintf(stderr, "AllSpark backend: fatal case %s failed\n", name);

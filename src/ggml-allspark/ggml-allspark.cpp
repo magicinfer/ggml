@@ -2,9 +2,12 @@
 #include "common.h"
 #include "allspark_ops.h"
 #include "op_tensor.h"
+#include "sim-memory.h"
 
+#include <atomic>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <string>
@@ -377,6 +380,18 @@ bool ggml_backend_is_allspark(ggml_backend_t backend) {
 // buffer
 
 /**
+ * @brief Holds the stable metadata and buffer type of a registered AllSpark
+ * device.
+ */
+struct ggml_backend_allspark_device_context {
+    int device;
+    std::string name;
+    std::string description;
+    ggml_backend_buffer_type buffer_type;
+    std::atomic<size_t> buffer_bytes{0};
+};
+
+/**
  * @brief Holds the owned runtime allocation and size of an AllSpark buffer.
  */
 struct ggml_backend_allspark_buffer_context {
@@ -489,6 +504,8 @@ static void ggml_backend_allspark_buffer_free_buffer(ggml_backend_buffer_t buffe
         !ggml_allspark_check(rtFree(ctx->data), "rtFree", ctx->device))) {
         GGML_ABORT("AllSpark: cannot free buffer on device %d", ctx->device);
     }
+    auto * dev_ctx = (ggml_backend_allspark_device_context *) buffer->buft->context;
+    dev_ctx->buffer_bytes.fetch_sub(ctx->size, std::memory_order_relaxed);
     delete ctx;
 }
 
@@ -689,7 +706,8 @@ static const char * ggml_backend_allspark_buffer_type_get_name(ggml_backend_buff
  * @return The allocated buffer, or nullptr on failure.
  */
 static ggml_backend_buffer_t ggml_backend_allspark_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    const int device = *(int *) buft->context;
+    auto * dev_ctx = (ggml_backend_allspark_device_context *) buft->context;
+    const int device = dev_ctx->device;
     std::unique_ptr<ggml_backend_allspark_buffer_context> ctx;
     try {
         ctx = std::make_unique<ggml_backend_allspark_buffer_context>();
@@ -710,6 +728,7 @@ static ggml_backend_buffer_t ggml_backend_allspark_buffer_type_alloc_buffer(ggml
             }
         }
         ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, ggml_backend_allspark_buffer_interface, ctx.get(), size);
+        dev_ctx->buffer_bytes.fetch_add(size, std::memory_order_relaxed);
         ctx.release();
         return buffer;
     } catch (const std::exception & e) {
@@ -909,17 +928,6 @@ static const ggml_backend_i ggml_backend_allspark_interface = {
 // device
 
 /**
- * @brief Holds the stable metadata and buffer type of a registered AllSpark
- * device.
- */
-struct ggml_backend_allspark_device_context {
-    int device;
-    std::string name;
-    std::string description;
-    ggml_backend_buffer_type buffer_type;
-};
-
-/**
  * @brief Retrieves an AllSpark device's registered name.
  *
  * @param dev The registered device.
@@ -957,8 +965,40 @@ static void ggml_backend_allspark_device_get_memory(ggml_backend_dev_t dev, size
     if (!ggml_allspark_check(rtSetDevice(ctx->device), "rtSetDevice", ctx->device)) {
         return;
     }
-    if (!ggml_allspark_check(rtMemGetInfo(free, total), "rtMemGetInfo", ctx->device)) {
-        *free = *total = 0;
+    rtNpuMemInfo info{};
+    const auto status = rtNpuMemGetInfo(&info);
+    if (status == rtSuccess) {
+        if (info.npuTotal && info.npuFree <= info.npuTotal) {
+            *free = info.npuFree;
+            *total = info.npuTotal;
+        } else {
+            GGML_LOG_ERROR("AllSpark: invalid NPU memory on device %d: %zu free of %zu\n",
+                           ctx->device, info.npuFree, info.npuTotal);
+        }
+        return;
+    }
+
+    // Only the simulator can use host RAM. Never substitute it for a failed hardware query.
+    const char * sim = std::getenv("ALLSPARK_SIM_HOME");
+    if (!sim || !*sim) {
+        sim = std::getenv("SIM_V212_HOME");
+    }
+    if (status != rtErrorNotYetImplemented || !sim || !*sim) {
+        ggml_allspark_check(status, "rtNpuMemGetInfo", ctx->device);
+        return;
+    }
+    try {
+        rtDeviceProp props{};
+        const size_t limit = rtGetDeviceProperties(&props, ctx->device) == rtSuccess ? props.totalGlobalMem : 0;
+        const auto estimate = ggml_allspark::sim_memory(ctx->buffer_bytes.load(std::memory_order_relaxed),
+                                                       limit, std::getenv("GGML_ALLSPARK_SIM_MEMORY_MIB"));
+        *free = estimate.free;
+        *total = estimate.total;
+        if (!*total) {
+            GGML_LOG_ERROR("AllSpark: cannot estimate SIM memory, check /proc and GGML_ALLSPARK_SIM_MEMORY_MIB\n");
+        }
+    } catch (const std::exception & e) {
+        GGML_LOG_ERROR("AllSpark: cannot estimate SIM memory: %s\n", e.what());
     }
 }
 
@@ -1458,7 +1498,7 @@ ggml_backend_reg_t ggml_backend_allspark_reg(void) {
                     dev_ctx->buffer_type = ggml_backend_buffer_type{
                         /* .iface   = */ ggml_backend_allspark_buffer_type_interface,
                         /* .device  = */ dev.get(),
-                        /* .context = */ &dev_ctx->device,
+                        /* .context = */ dev_ctx.get(),
                     };
                     ctx->device_contexts.push_back(std::move(dev_ctx));
                     ctx->devices.push_back(std::move(dev));
