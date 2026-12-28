@@ -72,6 +72,130 @@ static std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_ranked(const 
 }
 
 /**
+ * @brief Checks window reconstruction metadata against ACLIB restrictions.
+ * @param dst Window reconstruction node.
+ * @return True when descriptors and attributes are supported.
+ */
+bool ggml_allspark_supports_win_unpart(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0]) return false;
+    const auto * src = dst->src[0];
+    const int64_t width = dst->ne[1], height = dst->ne[2];
+    const int64_t window = ggml_get_op_params_i32(dst, 0);
+    if (width <= 0 || height <= 0 || width > INT32_MAX || height > INT32_MAX || window <= 0 ||
+        dst->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32 ||
+        !ggml_allspark_descriptor_supported(src) || !ggml_allspark_descriptor_supported(dst) ||
+        !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || dst->ne[3] != 1 ||
+        src->ne[0] != dst->ne[0] || src->ne[1] != window || src->ne[2] != window) return false;
+    return src->ne[3] == ((width - 1) / window + 1) * ((height - 1) / window + 1);
+}
+
+/**
+ * @brief Enqueues window reconstruction on the backend stream.
+ * @param ctx Backend context retaining descriptors until completion.
+ * @param dst Supported window reconstruction node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_win_unpart(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_pool_alloc snapshot(ctx);
+    ggml_tensor src = *dst->src[0];
+    src.data = ggml_allspark_read_input(ctx, &src, dst, snapshot);
+    if (!src.data) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(&src, 4)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 3)};
+    pending->op = std::make_unique<allspark::aclib::WinUnpartOp>(pending->inputs, pending->outputs,
+        allspark::aclib::WinUnpartAttrs(dst->ne[1], dst->ne[2], ggml_get_op_params_i32(dst, 0)), ctx.aclib);
+    const bool ok = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (ok) snapshot.allow_release();
+    return ok;
+}
+
+/**
+ * @brief Checks timestep embedding metadata against ACLIB restrictions.
+ * @param dst Timestep embedding node.
+ * @return True when descriptors and attributes are supported.
+ */
+bool ggml_allspark_supports_timestep_embedding(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0]) return false;
+    const auto * src = dst->src[0];
+    const int64_t dim = ggml_get_op_params_i32(dst, 0);
+    const int64_t period = ggml_get_op_params_i32(dst, 1);
+    if (src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || dim <= 0 || period <= 0 ||
+        !ggml_allspark_descriptor_supported(src) || !ggml_allspark_descriptor_supported(dst) ||
+        src->ne[1] != 1 || src->ne[2] != 1 || src->ne[3] != 1 || dst->ne[0] != dim ||
+        dst->ne[1] != src->ne[0] || dst->ne[2] != 1 || dst->ne[3] != 1 || !ggml_is_contiguous(dst)) return false;
+    return src->ne[0] <= INT32_MAX / 4 / dim &&
+        (src->ne[0] == 1 || src->nb[0] <= size_t((INT32_MAX - 4) / (src->ne[0] - 1)));
+}
+
+/**
+ * @brief Enqueues timestep embedding on the backend stream.
+ * @param ctx Backend context retaining descriptors until completion.
+ * @param dst Supported timestep embedding node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_timestep_embedding(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_pool_alloc snapshot(ctx);
+    ggml_tensor src = *dst->src[0];
+    src.data = ggml_allspark_read_input(ctx, &src, dst, snapshot);
+    if (!src.data) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(&src, 1)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 2)};
+    pending->op = std::make_unique<allspark::aclib::TimestepEmbeddingOp>(pending->inputs, pending->outputs,
+        allspark::aclib::TimestepEmbeddingAttrs(ggml_get_op_params_i32(dst, 0), ggml_get_op_params_i32(dst, 1)), ctx.aclib);
+    const bool ok = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (ok) snapshot.allow_release();
+    return ok;
+}
+
+/**
+ * @brief Checks equality reduction metadata against ACLIB restrictions.
+ * @param dst Equality reduction node.
+ * @return True when descriptors and attributes are supported.
+ */
+bool ggml_allspark_supports_count_equal(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1]) return false;
+    const auto * left = dst->src[0];
+    const auto * right = dst->src[1];
+    if (left->type != GGML_TYPE_I32 || right->type != GGML_TYPE_I32 || dst->type != GGML_TYPE_I64 ||
+        !ggml_are_same_shape(left, right) || !ggml_allspark_descriptor_supported(left) ||
+        !ggml_allspark_descriptor_supported(right) || !ggml_allspark_descriptor_supported(dst) ||
+        ggml_nelements(dst) != 1) return false;
+    int64_t count = 1;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (left->ne[axis] > ((1LL << 30) - 1) / count) return false;
+        count *= left->ne[axis];
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues equality reduction on the backend stream.
+ * @param ctx Backend context retaining descriptors until completion.
+ * @param dst Supported equality reduction node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_count_equal(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_pool_alloc left_snapshot(ctx), right_snapshot(ctx);
+    ggml_tensor left = *dst->src[0], right = *dst->src[1];
+    left.data = ggml_allspark_read_input(ctx, &left, dst, left_snapshot);
+    right.data = ggml_allspark_read_input(ctx, &right, dst, right_snapshot);
+    if (!left.data || !right.data) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(&left, 4), ggml_allspark_bind_ranked(&right, 4)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 1)};
+    pending->op = std::make_unique<allspark::aclib::CountEqualOp>(pending->inputs, pending->outputs,
+        allspark::aclib::CountEqualAttrs{}, ctx.aclib);
+    const bool ok = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (ok) {
+        left_snapshot.allow_release();
+        right_snapshot.allow_release();
+    }
+    return ok;
+}
+
+/**
  * @brief Checks ADD_ID types, shapes and row strides.
  * @param dst Indexed addition node and its inputs.
  * @return True if the ACLIB descriptors are representable.
