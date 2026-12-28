@@ -700,9 +700,15 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
     } else if (unsupported) {
         expected_error = "unsupported operation SILU_BACK";
         expected_inflight = 1;
-    } else if (strcmp(name, "overlap") == 0) {
+    } else if (strcmp(name, "add-copyback") == 0) {
         graph.y->data = graph.b->data;
-        expected_error = "unsupported ADD output overlap";
+        static const auto copy = ctx.memcpy_async;
+        static const void * output = graph.y->data;
+        ctx.memcpy_async = +[](void * dst, const void * src, size_t size, rtMemcpyKind kind, rtStream_t stream) {
+            return dst == output ? rtErrorInvalidValue : copy(dst, src, size, kind, stream);
+        };
+        expected_error = "binary output copyback failed";
+        expected_inflight = 1;
     } else if (strcmp(name, "synchronize") == 0) {
         ctx.synchronize_stream = +[](rtStream_t) { return rtErrorInvalidValue; };
         expected_error = "rtStreamSynchronize failed";
@@ -1047,7 +1053,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     print_test(dev, "device-memory", "passed");
-    for (const char * name : { "layout", "storage", "unsupported", "overlap", "synchronize", "async-copy" }) {
+    for (const char * name : { "layout", "storage", "unsupported", "add-copyback", "synchronize", "async-copy" }) {
         if (!test_fatal_case(argv[0], name)) {
             fprintf(stderr, "AllSpark backend: fatal case %s failed\n", name);
             return 1;

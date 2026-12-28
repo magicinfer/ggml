@@ -4035,7 +4035,8 @@ static bool ggml_allspark_add_quantized(ggml_backend_allspark_context & ctx, ggm
  * Q8_0, Q4_0 and Q4_1 require a same-shape F32 right input and a separate
  * dense F32, F16 or BF16 output. For floating-point inputs an exact alias of src0
  * with disjoint src1 storage uses the explicit in-place operator.
- * Both paths bind the prepared layouts, including any broadcast axes.
+ * The binary wrapper has redirected all other overlaps to temporary storage.
+ * Both floating-point paths bind the prepared layouts, including broadcast axes.
  *
  * @param ctx The backend context owning the stream and temporary memory pool.
  * @param dst The ADD destination tensor with its two sources.
@@ -4048,24 +4049,12 @@ static bool ggml_allspark_add_quantized(ggml_backend_allspark_context & ctx, ggm
 bool ggml_allspark_add(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan) {
     GGML_ASSERT(dst->op == GGML_OP_ADD);
 
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-    const bool overlaps_src0 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], src0->data, plan.span_bytes[0]);
-    const bool overlaps_src1 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], src1->data, plan.span_bytes[1]);
-
-    if (ggml_is_quantized(src0->type)) {
-        return !overlaps_src0 && !overlaps_src1 && ggml_allspark_add_quantized(ctx, dst);
-    }
-
-    // Layout preparation has already checked that dst and src0 have the same shape.
-    const bool inplace = dst->data == src0->data && !overlaps_src1 && ggml_are_same_stride(dst, src0);
-    if ((overlaps_src0 || overlaps_src1) && !inplace) {
-        GGML_LOG_ERROR("AllSpark: unsupported ADD output overlap for %s on device %d\n", dst->name, ctx.device);
-        return false;
+    if (ggml_is_quantized(dst->src[0]->type)) {
+        return ggml_allspark_add_quantized(ctx, dst);
     }
 
     auto pending = ggml_allspark_bind_binary(dst, plan);
-    if (inplace) {
+    if (dst->data == dst->src[0]->data) {
         pending->op = std::make_unique<allspark::aclib::AddOp_>(pending->inputs, pending->outputs,
             allspark::aclib::AddAttrs(1.0), ctx.aclib);
     } else {

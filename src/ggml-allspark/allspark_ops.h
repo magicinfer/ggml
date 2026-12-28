@@ -840,7 +840,7 @@ bool ggml_allspark_l2_norm(ggml_backend_allspark_context & ctx, ggml_tensor * ds
  * Q8_0, Q4_0 and Q4_1 require a same-shape F32 right input and a separate
  * dense F32, F16 or BF16 output. For floating-point inputs an exact alias of src0
  * with disjoint src1 storage uses the explicit in-place operator.
- * Other output overlaps are rejected before submission.
+ * The binary wrapper stages all other output overlaps before submission.
  *
  * @param ctx The backend context owning the stream and temporary memory pool.
  * @param dst The ADD destination tensor with its two sources.
@@ -1010,8 +1010,9 @@ bool ggml_allspark_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst)
 /**
  * @brief Prepares the operand layouts and submits a binary element-wise node.
  *
- * ADD retains its existing storage checks. Other binary operations use a
- * stream-ordered temporary output when an input overlaps the destination.
+ * Validate ADD storage before redirecting any writes. Overlaps that cannot
+ * use an in-place operator use a stream-ordered temporary output. Copying
+ * the full span in both directions preserves gaps in strided outputs.
  *
  * @tparam binary_op The submission function for the dispatched operation.
  * @param ctx The backend context owning the execution stream.
@@ -1037,24 +1038,27 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
             return false;
         }
     }
+    const bool overlaps_src1 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2],
+                                                           dst->src[1]->data, plan.span_bytes[1]);
+    const bool add_inplace = dst->op == GGML_OP_ADD && !overlaps_src1 &&
+        dst->data == dst->src[0]->data && ggml_are_same_layout(dst, dst->src[0]);
     const bool sub_inplace = dst->op == GGML_OP_SUB && dst->data == dst->src[0]->data &&
         ggml_are_same_stride(dst, dst->src[0]) &&
-        (!ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1]) ||
+        (!overlaps_src1 ||
          (dst->data == dst->src[1]->data && ggml_are_same_shape(dst, dst->src[1]) &&
           ggml_are_same_stride(dst, dst->src[1])));
     const bool mul_inplace = dst->op == GGML_OP_MUL && dst->data == dst->src[0]->data &&
         ggml_are_same_stride(dst, dst->src[0]) &&
-        (!ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1]) ||
+        (!overlaps_src1 ||
          (dst->data == dst->src[1]->data && ggml_are_same_shape(dst, dst->src[1]) &&
           ggml_are_same_stride(dst, dst->src[1]) && dst->type == dst->src[1]->type));
     const bool div_inplace = dst->op == GGML_OP_DIV && dst->data == dst->src[0]->data &&
         ggml_are_same_stride(dst, dst->src[0]) &&
-        (!ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1]) ||
+        (!overlaps_src1 ||
          (dst->data == dst->src[1]->data && ggml_are_same_shape(dst, dst->src[1]) &&
           ggml_are_same_stride(dst, dst->src[1]) && dst->type == dst->src[1]->type));
-    if (dst->op != GGML_OP_ADD && !sub_inplace && !mul_inplace && !div_inplace &&
-        (ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[0]->data, plan.span_bytes[0]) ||
-         ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1]))) {
+    if (!add_inplace && !sub_inplace && !mul_inplace && !div_inplace &&
+        (overlaps_src1 || ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[0]->data, plan.span_bytes[0]))) {
         ggml_allspark_pool_alloc temporary(ctx);
         if (!temporary.alloc(plan.span_bytes[2], GGML_ALLSPARK_ALIGNMENT)) {
             return false;
