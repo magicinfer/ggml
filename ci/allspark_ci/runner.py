@@ -90,6 +90,9 @@ def prepare(args):
     for case in cases:
         check_elf(stage / "bin" / case["argv"][0], arch)
     check_elf(stage / "lib/libop.so", arch)
+    if args.target in {"infer", "asic"}:
+        for name in ("libruntime.so", "libinference_api.so"):
+            check_elf(stage / "runtime/lib" / name, arch)
     if args.target == "asic":
         for library in (stage / "lib").iterdir():
             if re.match(r"lib(?:runtime|inference_api|nxmap|nxc2c-pcie|jarvis)\.so", library.name):
@@ -207,11 +210,30 @@ def runtime_environment(args, payload):
         env.update(ALLSPARK_SIM_HOME=str(sim), SIM_V212_HOME=str(sim))
         env.setdefault("SET_CCA_KERNELBUFFER_SIZE", "268435456")
 
-    for path in expected.values():
-        if not path.is_file():
-            raise RunError(f"missing Runtime or ACLib component: {path}")
     env["LD_LIBRARY_PATH"] = os.pathsep.join(map(str, paths))
     return env, expected
+
+
+def select_runtime(payload, env, expected, result, probe):
+    """Choose once before running tests. Keep driver libraries on the target."""
+    system = expected["libruntime.so"].parent
+    result["runtime_source"] = "system"
+    try:
+        return probe()
+    except (RunError, FileNotFoundError) as error:
+        fallback = payload / "runtime/lib"
+        if not fallback.is_dir():
+            raise
+        result["runtime_fallback_reason"] = str(error)
+        print(f"Runtime probe failed in {system}: {error}. Trying {fallback}", flush=True)
+    for name in ("libruntime.so", "libinference_api.so"):
+        if not (fallback / name).is_file():
+            raise RunError(f"incomplete fallback Runtime: {fallback / name}")
+        if name in expected:
+            expected[name] = fallback / name
+    env["LD_LIBRARY_PATH"] = str(fallback) + os.pathsep + env["LD_LIBRARY_PATH"]
+    result["runtime_source"] = "payload"
+    return probe()
 
 
 def check_bindings(program, attempt, env, expected, arch="x86_64", *, relocations=True):
@@ -242,13 +264,12 @@ def check_bindings(program, attempt, env, expected, arch="x86_64", *, relocation
     return bindings
 
 
-def check_infer_bindings(program, attempt, env, expected):
+def check_infer_bindings(program, attempt, env, expected, host_lib):
     bindings = check_bindings(program, attempt, env, expected)
     log = attempt / f"{program.name}.ldd"
     if any(name.startswith("libjarvis.so") for name in bindings):
         raise RunError(f"unexpected simulator dependency in PCIe mode: {log}")
     pcie = {name: Path(path) for name, path in bindings.items() if re.fullmatch(r"libnxc2c-pcie\.so(?:\..+)?", name)}
-    host_lib = expected["libruntime.so"].parent
     if not pcie or any(path.resolve() != (host_lib / name).resolve() for name, path in pcie.items()):
         raise RunError(f"{program.name} did not resolve a PCIe library from {host_lib}; see {log}")
     return pcie
@@ -337,10 +358,16 @@ def test(args):
                 archive.extractall(payload, filter="data")
             env, expected = runtime_environment(args, payload)
             if args.target == "infer":
-                host_runtime = {name: path for name, path in expected.items() if name != "libop.so"}
-                for case in result["cases"]:
-                    host_runtime.update(check_infer_bindings(payload / "bin" / case["argv"][0], attempt, env, expected))
-                result["host_runtime_sha256"] = {name: digest(path) for name, path in host_runtime.items()}
+                def probe():
+                    runtime = {name: path for name, path in expected.items() if name != "libop.so"}
+                    for path in runtime.values():
+                        check_elf(path)
+                    for case in result["cases"]:
+                        program = payload / "bin" / case["argv"][0]
+                        runtime.update(check_infer_bindings(program, attempt, env, expected, args.idk / "lib"))
+                    return {name: digest(path) for name, path in runtime.items()}
+
+                result["host_runtime_sha256"] = select_runtime(payload, env, expected, result, probe)
             for case in result["cases"]:
                 run_case(case, payload / "bin" / case["argv"][0], attempt, env, args.target)
         passed = all(case["status"] == "PASS" for case in result["cases"])

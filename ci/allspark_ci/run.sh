@@ -200,6 +200,22 @@ build_payload() (
     for name in "${tests[@]}"; do cp "$build/bin/$name" "$stage/bin/"; done
     cp -a "$build/src"/libggml*.so* "$build/src/ggml-allspark"/libggml-allspark.so* "$stage/lib/"
     cp -a "$deps/aclib/lib/$aclib_arch/." "$stage/lib/"
+    if [[ "$target" != sim ]]; then
+        # Keep the fallback separate so it cannot shadow a working system Runtime.
+        mkdir -p "$stage/runtime/lib"
+        cp -L "$sdk/lib/"{libruntime,libinference_api}.so "$stage/runtime/lib/"
+        if [[ "$target" == infer ]]; then
+            # The Host supplies PCIe. Some IDK installations lack the other user-space dependencies.
+            for dir in "$sdk"/3rdparty/*/lib; do
+                [[ -d "$dir" ]] || continue
+                for name in libcommon_profiler libnx_buffer libnx_log libnxmap libnx_allocator libnx_ringbuffer libparameters; do
+                    for file in "$dir/$name.so"*; do
+                        [[ -f "$file" ]] && cp -L "$file" "$stage/runtime/lib/"
+                    done
+                done
+            done
+        fi
+    fi
     if [[ "$target" == sim ]]; then
         mkdir "$stage/runtime"
         cp -a "$sdk/lib" "$stage/runtime/"
