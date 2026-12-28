@@ -71,26 +71,24 @@ static bool test_overlap(ggml_backend_t backend, size_t count, size_t a_offset, 
     const bool overlaps_a = y_offset < a_offset + count && a_offset < y_offset + y_span;
     const bool overlaps_b = y_offset < b_offset + b_count && b_offset < y_offset + y_span;
     const bool inplace = y_offset == a_offset && y_stride == 1 && !overlaps_b;
-    const bool supported = inplace || (!overlaps_a && !overlaps_b);
+    const bool staged = !inplace && (overlaps_a || overlaps_b);
     for (int round = 0; round < 2; ++round) {
         std::vector<float> input(total), result(total);
         for (size_t i = 0; i < total; ++i) {
             input[i] = float(int(i % 31) - 15 + round);
         }
         auto expected = input;
-        if (supported) {
-            for (size_t i = 0; i < count; ++i) {
-                expected[y_offset + i * y_stride] = input[a_offset + i] + input[b_offset + i % b_count];
-            }
+        for (size_t i = 0; i < count; ++i) {
+            expected[y_offset + i * y_stride] = input[a_offset + i] + input[b_offset + i % b_count];
         }
         ggml_backend_tensor_set(whole, input.data(), 0, total * sizeof(float));
         const bool submitted = ggml_allspark_binary_op<ggml_allspark_add>(backend_ctx, y);
-        const bool dispatched = backend_ctx.inflight.size() == size_t(supported) &&
-            (!submitted || (backend_ctx.inflight.front()->op.index() == size_t(inplace) &&
-                           backend_ctx.inflight.front()->outputs.front()->ptr.get() == y->data));
+        const bool dispatched = backend_ctx.inflight.size() == 1 &&
+            backend_ctx.inflight.front()->op.index() == size_t(inplace) &&
+            (backend_ctx.inflight.front()->outputs.front()->ptr.get() != y->data) == staged;
         ggml_backend_synchronize(backend);
         ggml_backend_tensor_get(whole, result.data(), 0, total * sizeof(float));
-        if (submitted != supported || !dispatched || result != expected) {
+        if (!submitted || !dispatched || result != expected) {
             return false;
         }
     }
@@ -175,6 +173,96 @@ static void store_value(ggml_type type, uint8_t * addr, float value) {
         const auto converted = ggml_fp32_to_bf16(value);
         memcpy(addr, &converted, sizeof(converted));
     }
+}
+
+/**
+ * @brief Checks two consecutive self-adds before synchronizing the stream.
+ *
+ * @param backend AllSpark backend executing the graph.
+ * @param type Floating-point type of the shared input and output.
+ * @return True if every value is quadrupled in the original buffer.
+ */
+static bool test_self_add(ggml_backend_t backend, ggml_type type) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * x = ggml_new_tensor_2d(ctx.get(), type, 33, 5);
+    auto * y = ggml_add_inplace(ctx.get(), x, x);
+    auto * z = ggml_add_inplace(ctx.get(), y, y);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, z);
+    if (!ggml_backend_supports_op(backend, y)) {
+        return false;
+    }
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buffer || z->data != x->data || !ggml_backend_supports_op(backend, y)) {
+        return false;
+    }
+    std::vector<uint8_t> input(ggml_nbytes(x)), expected(input.size()), result(input.size());
+    for (size_t i = 0; i < input.size(); i += ggml_type_size(type)) {
+        const float value = float(int(i % 31) - 15);
+        store_value(type, input.data() + i, value);
+        store_value(type, expected.data() + i, 4 * value);
+    }
+    ggml_backend_tensor_set(x, input.data(), 0, input.size());
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    ggml_backend_tensor_get(x, result.data(), 0, result.size());
+    return result == expected;
+}
+
+/**
+ * @brief Exercises reuse of a residual branch or a scheduler copy as ADD output.
+ *
+ * @param backend AllSpark backend executing SiLU and ADD.
+ * @param cpu CPU backend for the optional second branch.
+ * @param split Whether to add a CPU Tanh result copied to AllSpark.
+ * @return True if ADD reuses its second input and produces the expected values.
+ */
+static bool test_scheduled_add(ggml_backend_t backend, ggml_backend_t cpu, bool split) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 32, 8);
+    ggml_set_input(x);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buffer) {
+        return false;
+    }
+    auto * silu = ggml_silu(ctx.get(), x);
+    auto * rhs = split ? ggml_tanh(ctx.get(), x) : silu;
+    auto * y = ggml_add(ctx.get(), split ? silu : x, rhs);
+    ggml_set_output(y);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, y);
+    ggml_backend_t backends[] = { backend, cpu };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true));
+    if (split) {
+        ggml_set_output(silu);
+        ggml_set_output(rhs);
+        ggml_backend_sched_set_tensor_backend(sched.get(), rhs, cpu);
+    }
+    ggml_backend_sched_set_tensor_backend(sched.get(), silu, backend);
+    ggml_backend_sched_set_tensor_backend(sched.get(), y, backend);
+    if (!ggml_backend_supports_op(backend, y) || !ggml_backend_sched_alloc_graph(sched.get(), graph) ||
+        !ggml_backend_supports_op(backend, y) || (split && y->src[1] == rhs) ||
+        y->data == y->src[0]->data || y->data != y->src[1]->data) {
+        return false;
+    }
+    std::vector<float> input(ggml_nelements(x)), result(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = float(int(i % 17) - 8) / 4;
+    }
+    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    ggml_backend_tensor_get(y, result.data(), 0, ggml_nbytes(y));
+    for (size_t i = 0; i < input.size(); ++i) {
+        const float v = input[i];
+        const float expected = v / (1 + std::exp(-v)) + (split ? std::tanh(v) : v);
+        if (!(std::abs(result[i] - expected) < 1e-5f)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool is_add_test_nan(ggml_type type, const uint8_t * addr) {
@@ -383,6 +471,18 @@ static bool test_mixed_add_cast(ggml_backend_t device, ggml_backend_t cpu, ggml_
     }
     ggml_backend_graph_copy_free(reference);
     if (!cpu_ok || !device_ok) return false;
+    if (!padded && output_type == GGML_TYPE_F32) {
+        // Rebind the same ADD to the right input, including quantized left inputs.
+        output->data = right->data;
+        if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        std::vector<uint8_t> aliased(actual.size());
+        ggml_backend_tensor_get(right, aliased.data(), 0, aliased.size());
+        if (aliased != actual) {
+            return false;
+        }
+    }
     std::vector<float> expected_float(64), actual_float(64);
     if (output_type == GGML_TYPE_F32) {
         std::memcpy(expected_float.data(), expected.data(), expected.size());
@@ -525,7 +625,22 @@ int main() {
             return 1;
         }
     }
-    printf("AllSpark ADD: output alias dispatch and rejection passed\n");
+    printf("AllSpark ADD: output alias dispatch and copyback passed\n");
+    for (auto type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        if (!test_self_add(backend.get(), type)) {
+            fprintf(stderr, "AllSpark ADD: self-add failed for %s\n", ggml_type_name(type));
+            return 1;
+        }
+    }
+    print_test(dev, "self-add", "passed");
+    for (bool split : { false, true }) {
+        const char * name = split ? "split-diamond" : "residual-src1";
+        if (!test_scheduled_add(backend.get(), cpu.get(), split)) {
+            print_test(dev, name, "failed");
+            return 1;
+        }
+        print_test(dev, name, "passed");
+    }
     struct layout_case {
         const char * name;
         ggml_type type;
