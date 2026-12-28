@@ -6655,7 +6655,6 @@ struct ggml_tensor * ggml_lightning_indexer(
 
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
-    GGML_ASSERT(mask != NULL);
     GGML_ASSERT(    mask->type == GGML_TYPE_F16);
     GGML_ASSERT(      q->ne[0] == k->ne[0]);
     GGML_ASSERT(   mask->ne[0] == k->ne[2]);
