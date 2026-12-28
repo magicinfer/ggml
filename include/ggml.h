@@ -2515,7 +2515,7 @@ extern "C" {
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
     // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
     // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
-    // mask:    [n_kv,       n_batch,    1,       ne33] !! f16 !!
+    // mask:    [n_kv,       n_batch,    1,       ne33] !! required, f16 !!
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //
     // broadcast:

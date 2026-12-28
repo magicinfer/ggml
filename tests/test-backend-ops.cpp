@@ -15983,6 +15983,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 #endif
 
     // lightning_indexer
+    test_cases.emplace_back(new test_lightning_indexer(32, 4, 16, 4, 1, 1, GGML_TYPE_F32));
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3,
                             GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0,
                             GGML_TYPE_Q4_1, GGML_TYPE_IQ4_NL }) {
