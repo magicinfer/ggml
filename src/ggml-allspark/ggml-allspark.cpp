@@ -1329,11 +1329,6 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_mul_mat(op);
         case GGML_OP_CPY:
             return ggml_allspark_supports_cpy(op);
-        case GGML_OP_ADD: {
-            ggml_allspark_binary_plan plan;
-            return ggml_allspark_prepare_binary(op, plan);
-        }
-
         case GGML_OP_SCALE:
             return ggml_allspark_supports_scale(op);
         case GGML_OP_CONT:
@@ -1444,39 +1439,12 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             ggml_allspark_unary_plan plan;
             return ggml_allspark_prepare_unary(op, plan);
         }
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
         case GGML_OP_DIV: {
             ggml_allspark_binary_plan plan;
             return ggml_allspark_prepare_binary(op, plan);
-        }
-        case GGML_OP_MUL:
-        case GGML_OP_SUB: {
-            ggml_allspark_binary_plan plan;
-            if (!ggml_allspark_prepare_binary(op, plan)) {
-                return false;
-            }
-            const ggml_type left = op->src[0]->type;
-            const ggml_type right = op->src[1]->type;
-            ggml_type common = left;
-            if (left != right) {
-                if (left == GGML_TYPE_F32 || right == GGML_TYPE_F32 ||
-                    (left == GGML_TYPE_F16 && right == GGML_TYPE_BF16) ||
-                    (left == GGML_TYPE_BF16 && right == GGML_TYPE_F16)) {
-                    common = GGML_TYPE_F32;
-                } else if (left == GGML_TYPE_F16 || right == GGML_TYPE_F16) {
-                    common = GGML_TYPE_F16;
-                } else if (left == GGML_TYPE_BF16 || right == GGML_TYPE_BF16) {
-                    common = GGML_TYPE_BF16;
-                } else {
-                    common = ggml_type_size(left) >= ggml_type_size(right) ? left : right;
-                }
-            }
-            if (op->op == GGML_OP_SUB) {
-                const bool left_float = left == GGML_TYPE_F32 || left == GGML_TYPE_F16 || left == GGML_TYPE_BF16;
-                const bool common_float = common == GGML_TYPE_F32 || common == GGML_TYPE_F16 || common == GGML_TYPE_BF16;
-                return op->type == left && (left_float || !common_float);
-            }
-            return common == op->type || (op->op == GGML_OP_MUL &&
-                   (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16) && common == GGML_TYPE_F32);
         }
 
         default:
