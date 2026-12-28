@@ -12,12 +12,27 @@
 #define RT_GET_MEMORY_INTERFACES
 #include <rt/interface_memory.h>
 
+#include <iosfwd>
 #include <memory>
 #include <variant>
 #include <vector>
 
 constexpr size_t GGML_ALLSPARK_ALIGNMENT = 256;
 constexpr size_t GGML_ALLSPARK_WORKSPACE_ALIGNMENT = 2 * 1024 * 1024;
+
+namespace ggml_allspark {
+
+struct memory_info {
+    size_t free = 0;
+    size_t total = 0;
+
+    void constrain(size_t limit, size_t used);
+};
+
+memory_info host_memory(std::istream & input);
+memory_info sim_memory(size_t allocated, size_t device_limit, const char * limit_mib);
+
+} // namespace ggml_allspark
 
 /**
  * @brief Checks a runtime status and reports an error on failure.

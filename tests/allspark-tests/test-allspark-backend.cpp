@@ -3,7 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-allspark/allspark_ops.h"
-#include "ggml-allspark/sim-memory.h"
+#include "ggml-allspark/common.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <sstream>
 #include <vector>
 
 #include <spawn.h>

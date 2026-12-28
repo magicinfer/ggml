@@ -123,7 +123,6 @@ ggml_add_backend_library(ggml-allspark
     op_tensor.h
     allspark_ops.cpp
     allspark_ops.h
-    sim-memory.h
     common.h)
 
 target_compile_features(ggml-allspark PRIVATE cxx_std_17)
