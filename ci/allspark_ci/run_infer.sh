@@ -96,9 +96,8 @@ check_host() {
     for device in /dev/nxc2c_pcie_ctrl /dev/dma_heap/system /dev/udmabuf; do
         [[ -c "$device" ]] || preflight_fail "missing device: $device"
     done
-    for library in libruntime.so libinference_api.so; do
-        [[ -f "$idk/lib/$library" ]] || preflight_fail "missing Host IDK library: $idk/lib/$library"
-    done
+    compgen -G "$idk/lib/libnxc2c-pcie.so*" >/dev/null \
+        || preflight_fail "missing Host PCIe library under $idk/lib"
     docker image inspect "$image" >/dev/null \
         || preflight_fail "set ALLSPARK_INFER_IMAGE to an installed Ubuntu 24.04 ADK image"
     printf '[PASS] Host tools, PCIe devices, IDK and Docker image\n'
