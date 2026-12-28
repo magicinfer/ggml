@@ -3560,8 +3560,8 @@ bool ggml_allspark_lightning_indexer(ggml_backend_allspark_context & ctx, ggml_t
         auto bound = ggml_allspark_bind_aclib_tensor(dtype, tensor->data, layout);
         if (index == 4) pending->outputs.push_back(bound); else pending->inputs.push_back(bound);
     }
-    pending->op = std::make_unique<allspark::aclib::GgmlLightningIndexerOp>(pending->inputs, pending->outputs,
-        allspark::aclib::GgmlLightningIndexerAttrs(ggml_allspark_indexer_format(dst->src[1]->type)), ctx.aclib);
+    pending->op = std::make_unique<allspark::aclib::LightningIndexerOp>(pending->inputs, pending->outputs,
+        allspark::aclib::LightningIndexerAttrs(ggml_allspark_indexer_format(dst->src[1]->type)), ctx.aclib);
     return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
 }
 

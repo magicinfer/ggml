@@ -203,7 +203,7 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::ArgmaxOp>, std::unique_ptr<allspark::aclib::FullOp>,
                  std::unique_ptr<allspark::aclib::MeanOp>,
                  std::unique_ptr<allspark::aclib::ArangeOp>, std::unique_ptr<allspark::aclib::FullLikeOp>,
-                 std::unique_ptr<allspark::aclib::FillOp>, std::unique_ptr<allspark::aclib::GgmlLightningIndexerOp>,
+                 std::unique_ptr<allspark::aclib::FillOp>, std::unique_ptr<allspark::aclib::LightningIndexerOp>,
                  std::unique_ptr<allspark::aclib::EinsumOp>, std::unique_ptr<allspark::aclib::CopyOp>,
                  std::unique_ptr<allspark::aclib::ConcatOp>, std::unique_ptr<allspark::aclib::TopkOp>,
                  std::unique_ptr<allspark::aclib::ArgsortOp>,
