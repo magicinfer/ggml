@@ -77,6 +77,7 @@ int main() {
     ggml_backend_ptr backend(ggml_backend_dev_init(device, nullptr));
     ggml_backend_ptr cpu(ggml_backend_dev_init(cpu_device, nullptr));
     if (!backend || !cpu) return 1;
+    if (!check_binary_views(backend.get(), cpu.get(), ggml_mul_inplace)) return 1;
     test_graph actual(backend.get());
     test_graph reference(cpu.get());
     if (!actual.buffer || !reference.buffer || !ggml_backend_dev_supports_op(device, actual.output)) return 1;

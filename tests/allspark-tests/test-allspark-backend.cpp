@@ -663,7 +663,24 @@ static bool test_stream_pool_reuse(ggml_backend_t backend, bool strided_rhs) {
     return true;
 }
 
-static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
+/**
+ * @brief Identifies submissions expected to fail without terminating the process.
+ *
+ * @param name Failure injected by the child process.
+ * @return True for a recoverable ADD failure.
+ */
+static bool recoverable_failure(const char * name) {
+    return strcmp(name, "layout") == 0 || strcmp(name, "storage") == 0 || strcmp(name, "add-copyback") == 0;
+}
+
+/**
+ * @brief Injects a failure and checks queued operations before synchronization.
+ *
+ * @param name Failure to inject.
+ * @param dev Device used by this child process.
+ * @return EXIT_SUCCESS only for an expected recoverable error.
+ */
+static int run_failure_case(const char * name, ggml_backend_dev_t dev) {
     const rlimit no_core = { 0, 0 };
     if (setrlimit(RLIMIT_CORE, &no_core) != 0) {
         return EXIT_FAILURE;
@@ -734,6 +751,11 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
     });
     if (async_copy) {
         ggml_backend_tensor_copy_async(backend.get(), backend.get(), graph.a, graph.b);
+    } else if (recoverable_failure(name)) {
+        const auto status = ggml_backend_graph_compute_async(backend.get(), graph.graph);
+        const bool ok = status == GGML_STATUS_FAILED && saw_error && ctx.inflight.size() == expected_inflight;
+        ggml_backend_synchronize(backend.get());
+        return ok && ctx.inflight.empty() ? EXIT_SUCCESS : EXIT_FAILURE;
     } else {
         ggml_backend_graph_compute(backend.get(), graph.graph);
     }
@@ -743,7 +765,14 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
     return EXIT_FAILURE;
 }
 
-static bool test_fatal_case(char * executable, const char * name) {
+/**
+ * @brief Checks the exit status or signal of an isolated failure test.
+ *
+ * @param executable Test binary to run.
+ * @param name Failure to inject.
+ * @return True if the error follows its expected reporting path.
+ */
+static bool test_failure_case(char * executable, const char * name) {
     char option[] = "--fatal-case";
     char * args[] = { executable, option, const_cast<char *>(name), nullptr };
     pid_t child;
@@ -755,6 +784,9 @@ static bool test_fatal_case(char * executable, const char * name) {
     do {
         waited = waitpid(child, &status, 0);
     } while (waited == -1 && errno == EINTR);
+    if (recoverable_failure(name)) {
+        return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS;
+    }
     return waited == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
 
@@ -1032,7 +1064,7 @@ static bool test_graph_rebind(ggml_backend_dev_t dev, const char * backend_param
 int main(int argc, char ** argv) {
     if (argc == 3 && strcmp(argv[1], "--fatal-case") == 0) {
         auto * dev = ggml_backend_dev_by_name("allspark:0");
-        return dev ? run_fatal_case(argv[2], dev) : EXIT_FAILURE;
+        return dev ? run_failure_case(argv[2], dev) : EXIT_FAILURE;
     }
     const char * backend_params = nullptr;
     if (argc == 3 && strcmp(argv[1], "--backend-params") == 0) {
@@ -1054,11 +1086,11 @@ int main(int argc, char ** argv) {
     }
     print_test(dev, "device-memory", "passed");
     for (const char * name : { "layout", "storage", "unsupported", "add-copyback", "synchronize", "async-copy" }) {
-        if (!test_fatal_case(argv[0], name)) {
-            fprintf(stderr, "AllSpark backend: fatal case %s failed\n", name);
+        if (!test_failure_case(argv[0], name)) {
+            fprintf(stderr, "AllSpark backend: failure case %s failed\n", name);
             return 1;
         }
-        printf("AllSpark backend: fatal case %s passed\n", name);
+        printf("AllSpark backend: failure case %s passed\n", name);
     }
     print_test(dev, "capabilities", "begin");
     if (!test_capabilities(dev)) {
