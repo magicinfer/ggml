@@ -208,7 +208,7 @@ def runtime_environment(args, payload):
         sim = payload / "sim_v21_2"
         paths = [libraries, runtime, sim / "lib", *sorted((payload / "runtime/3rdparty").glob("*/lib"))]
         env.update(ALLSPARK_SIM_HOME=str(sim), SIM_V212_HOME=str(sim))
-        env.setdefault("SET_CCA_KERNELBUFFER_SIZE", "268435456")
+        env["SET_CCA_KERNELBUFFER_SIZE"] = env.get("SET_CCA_KERNELBUFFER_SIZE") or "268435456"
 
     env["LD_LIBRARY_PATH"] = os.pathsep.join(map(str, paths))
     return env, expected
