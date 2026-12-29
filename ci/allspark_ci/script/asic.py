@@ -78,8 +78,6 @@ with tempfile.TemporaryDirectory(dir=str(run_dir / "work"), prefix="unpack-") as
     (root / "prepared.json").write_bytes(descriptor)
     control = root / "control"
     entry = control / "asic.py"
-    if len(sys.argv) > 5 and sys.argv[5]:
-        os.environ["SET_CCA_KERNELBUFFER_SIZE"] = sys.argv[5]
     sys.argv = [str(entry), "board", str(run_dir), str(root), sys.argv[3], sys.argv[4]]
     sys.path.insert(0, str(control))
     runpy.run_path(str(entry), run_name="__main__")
@@ -236,11 +234,11 @@ def configure_kernelbuffer(path, names, profile_env, apply, attempt):
 def board_env(board, payload):
     libraries = payload / "lib"
     runtime = Path(board["runtime_lib_dir"]).resolve(strict=True)
-    env = runner.base_runtime_environment()
+    env = dict(os.environ, LC_ALL="C", TARGET_NPU_VERSION="GX815P")
     for key in tuple(env):
         if key.startswith(("SIM_", "ALLSPARK_ARTIFACTORY_", "LD_")) or key in {
             "ALLSPARK_SIM_HOME", "ALLSPARK_RUNTIME_ROOT", "ALLSPARK_USE_INFER_RUNTIME",
-            "ARTIFACTORY_PASSWORD", "SET_ALLSPARK_PLUGIN_PATH",
+            "ARTIFACTORY_PASSWORD", "SET_CCA_KERNELBUFFER_SIZE", "SET_ALLSPARK_PLUGIN_PATH",
             "RUNTIME_ASYNC_COPY_BUFFER_CONFIG_PROFILE",
         }:
             env.pop(key)
@@ -671,7 +669,7 @@ def control_test(args):
                     lease.update("refresh")
                     timeout = 180 + sum(case["timeout_sec"] + 100 for case in manifest["cases"])
                     command = ["python3", "-B", "-c", BOARD_BOOTSTRAP, board_run, args.manifest_sha256,
-                               json.dumps(board), board_id, os.environ.get("SET_CCA_KERNELBUFFER_SIZE", "")]
+                               json.dumps(board), board_id]
                     launched = unconfirmed = True
                     rc = remote.run_board(command, timeout=timeout, refresh=lambda: lease.update("refresh"))
                     unconfirmed = rc == 255

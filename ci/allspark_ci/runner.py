@@ -190,19 +190,15 @@ def run_command(argv, cwd, env, stdout, stderr, timeout, stdin=None):
             raise
 
 
-def base_runtime_environment():
-    return dict(os.environ, LC_ALL="C", TARGET_NPU_VERSION="GX815P",
-                SET_CCA_KERNELBUFFER_SIZE=os.environ.get("SET_CCA_KERNELBUFFER_SIZE") or "268435456")
-
-
 def runtime_environment(args, payload):
-    env = base_runtime_environment()
+    env = dict(os.environ, LC_ALL="C", TARGET_NPU_VERSION="GX815P")
     for variable in ("LD_PRELOAD", "LD_LIBRARY_PATH", "SET_ALLSPARK_PLUGIN_PATH", "ALLSPARK_SIM_HOME", "SIM_V212_HOME",
                      "ALLSPARK_ARTIFACTORY_PASSWORD", "ARTIFACTORY_PASSWORD"):
         env.pop(variable, None)
     libraries = payload / "lib"
     expected = {}
     if args.target == "infer":
+        env.pop("SET_CCA_KERNELBUFFER_SIZE", None)
         runtime = args.idk / "lib"
         paths = [runtime, libraries]
         expected = {name: runtime / name for name in ("libruntime.so", "libinference_api.so")}
@@ -212,6 +208,7 @@ def runtime_environment(args, payload):
         sim = payload / "sim_v21_2"
         paths = [libraries, runtime, sim / "lib", *sorted((payload / "runtime/3rdparty").glob("*/lib"))]
         env.update(ALLSPARK_SIM_HOME=str(sim), SIM_V212_HOME=str(sim))
+        env["SET_CCA_KERNELBUFFER_SIZE"] = env.get("SET_CCA_KERNELBUFFER_SIZE") or "268435456"
 
     env["LD_LIBRARY_PATH"] = os.pathsep.join(map(str, paths))
     return env, expected

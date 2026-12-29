@@ -39,7 +39,8 @@ class PlatformEnvironmentTest(unittest.TestCase):
                             "bash", "-ec", 'source ./allspark_env.source; env',
                         ], cwd=directory, env=env, text=True)
                         exported = dict(line.split("=", 1) for line in actual.splitlines())
-                        self.assertEqual(exported.get(BUFFER), value or "268435456")
+                        expected = (value or "268435456") if platform == "x86_sim" else value
+                        self.assertEqual(exported.get(BUFFER), expected)
 
     def test_runtime_environment(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -50,9 +51,10 @@ class PlatformEnvironmentTest(unittest.TestCase):
                     for target in ("sim", "infer"):
                         args = SimpleNamespace(target=target, idk=root)
                         env, _ = runner.runtime_environment(args, root)
-                        self.assertEqual(env.get(BUFFER), value or "268435456", target)
+                        expected = (value or "268435456") if target == "sim" else None
+                        self.assertEqual(env.get(BUFFER), expected, target)
                     env, _ = asic.board_env({"runtime_lib_dir": root}, root)
-                    self.assertEqual(env.get(BUFFER), value or "268435456", "asic")
+                    self.assertNotIn(BUFFER, env)
 
 
 if __name__ == "__main__":

@@ -212,7 +212,7 @@ container=$(docker run "${common_args[@]}" -d --name "ggml-infer-${preflight_dir
     --device /dev/dma_heap/system --device /dev/udmabuf \
     -v "$idk:$idk:ro" "${preflight_mount[@]}" \
     -e "GX815P_HOST_IDK_ROOT=$idk" -e "ALLSPARK_CARD_CONFIG_REPORT=$container_report" \
-    -e ALLSPARK_CASE_TIMEOUT -e SET_CCA_KERNELBUFFER_SIZE \
+    -e ALLSPARK_CASE_TIMEOUT \
     "$image" -c '
         stop_test() {
             if read -r test_pid 2>/dev/null </run/allspark-test.pid; then
