@@ -103,6 +103,10 @@ static void test_replay(ggml_backend_t backend, ggml_backend_t eager, ggml_conte
     for (const auto * block : resources.blocks) {
         GGML_ASSERT(!block->used && block->graph_refs && block->graph_temporary == (block != resources.workspace));
     }
+    if (output->op == GGML_OP_ARGSORT) {
+        GGML_ASSERT(resources.workspace != &state.pool.vmm.slot);
+        GGML_ASSERT(!resources.ops.empty() && !resources.ops.front()->supports_vmm());
+    }
     const size_t allocations = state.pool.stats.new_allocations;
     // No transfers or host waits between consecutive launches.
     constexpr size_t burst = 128;

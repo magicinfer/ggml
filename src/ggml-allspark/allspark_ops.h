@@ -1079,7 +1079,7 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
             return false;
         }
         temporary.defer_release();
-        if (!ggml_allspark_check(ctx.memcpy_async(temporary.data(), dst->data, plan.span_bytes[2],
+        if (!ggml_allspark_check(ctx.copy_async(temporary.data(), dst->data, plan.span_bytes[2],
                                                  rtMemcpyDeviceToDevice, ctx.stream), "binary output staging", ctx.device)) {
             return false;
         }
@@ -1087,7 +1087,7 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
         ggml_tensor staged = *dst;
         staged.data = temporary.data();
         if (!binary_op(ctx, &staged, plan) ||
-            !ggml_allspark_check(ctx.memcpy_async(dst->data, temporary.data(), plan.span_bytes[2],
+            !ggml_allspark_check(ctx.copy_async(dst->data, temporary.data(), plan.span_bytes[2],
                                                  rtMemcpyDeviceToDevice, ctx.stream), "binary output copyback", ctx.device)) {
             return false;
         }

@@ -2,6 +2,7 @@
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
+#include "vmm.h"
 
 #include <op_api.h>
 
@@ -99,6 +100,43 @@ struct ggml_allspark_allocation {
     bool reclaimable() const { return !used && !graph_refs; }
 };
 
+// This record never enters the ordinary pool's best-fit list. Its virtual
+// address remains stable while graphs pin it across physical growth.
+struct ggml_allspark_vmm_workspace {
+    enum result {
+        VMM_READY,
+        VMM_FALLBACK,
+        VMM_FAILED,
+    };
+
+    std::unique_ptr<ggml_allspark_vmm_provider> provider;
+    ggml_allspark_allocation slot;
+    size_t limit = 8 * 1024 * 1024;
+    size_t pending_peak = 0;
+    size_t growths = 0;
+    size_t fallbacks = 0;
+    size_t peak_mapped = 0;
+    bool required = false;
+    bool idle = true;
+    bool wait_failed = false;
+    bool quarantined = false;
+    bool registered = false;
+
+    ~ggml_allspark_vmm_workspace();
+
+    /** @brief Registers this backend and checks the requested VMM mode. */
+    bool init(int device);
+
+    /** @brief Acquires the slot, defers growth or reports a provider failure. */
+    result borrow(size_t bytes, rtStream_t stream);
+
+    /** @brief Releases an idle group after the last graph and local borrower. */
+    bool release();
+
+    /** @brief Counts the full mapping once, even when several graphs pin it. */
+    size_t graph_bytes() const { return slot.graph_refs ? slot.capacity : 0; }
+};
+
 enum ggml_allspark_pool_use {
     GGML_ALLSPARK_POOL_TEMPORARY,
     GGML_ALLSPARK_POOL_WORKSPACE,
@@ -136,6 +174,7 @@ struct ggml_allspark_pool {
     size_t cache_limit = SIZE_MAX; // budget applied after stream synchronization
     size_t graph_id = 0;
     ggml_allspark_pool_stats stats;
+    ggml_allspark_vmm_workspace vmm;
 
     // Runtime allocation functions also allow deterministic failure tests of the pool.
     decltype(&rtMalloc) malloc_device = rtMalloc;
@@ -213,6 +252,9 @@ private:
  * @brief Owns an ACLIB operator, descriptors and host transfer data until stream completion.
  */
 struct ggml_allspark_inflight_op {
+    /** @brief Checks the actual ACLIB operation and its validated VA layouts. */
+    bool supports_vmm() const;
+
     std::array<uint8_t, 2 * sizeof(float)> host_data{};
     allspark::aclib::Tensors_ptr inputs;
     allspark::aclib::Tensors_ptr outputs;
@@ -317,6 +359,16 @@ struct ggml_allspark_inflight_op {
     allspark::aclib::Status execute_async() const;
 };
 
+/**
+ * @brief Collects an ACLIB task for capture or enqueues it for eager execution.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Graph node used for diagnostics.
+ * @param pending Operator and descriptors transferred to the backend.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
+        std::unique_ptr<ggml_allspark_inflight_op> pending);
+
 #ifdef GGML_ALLSPARK_USE_GRAPH
 struct ggml_allspark_pool_alloc;
 
@@ -349,6 +401,7 @@ struct ggml_allspark_graph_resources {
     rtGraphExec_t exec = nullptr;
     rtEvent_t replay_event = nullptr;
     ggml_allspark_allocation * workspace = nullptr;
+    size_t workspace_peak = 0;
     bool pending = false;
 
     /**
@@ -373,9 +426,10 @@ struct ggml_allspark_graph_resources {
      *
      * @param peak Largest nonzero workspace request, in bytes.
      * @param borrow Short borrow retained through the first launch.
+     * @param eligible Whether every nonzero workspace accepts VMM.
      * @return True if the workspace was acquired.
      */
-    bool allocate_workspace(size_t peak, ggml_allspark_pool_alloc & borrow);
+    bool allocate_workspace(size_t peak, ggml_allspark_pool_alloc & borrow, bool eligible = false);
 
     /**
      * @brief Destroys Runtime handles before dropping the pool bindings.
@@ -461,6 +515,17 @@ struct ggml_allspark_graph_cache {
      */
     void complete(ggml_backend_allspark_context & ctx);
 };
+
+/** @brief Chooses one peak workspace for the prepared ACLIB task list. */
+ggml_status ggml_allspark_graph_bind_workspace(ggml_backend_allspark_context & ctx,
+        ggml_allspark_graph_resources & resources, ggml_allspark_pool_alloc & borrow);
+
+/** @brief Captures prepared tasks with their final scratch bindings. */
+bool ggml_allspark_graph_capture(ggml_backend_allspark_context & ctx, ggml_allspark_graph_resources & entry);
+
+/** @brief Enqueues a captured graph and retains its bindings through completion. */
+bool ggml_allspark_graph_launch(ggml_backend_allspark_context & ctx, ggml_allspark_graph & entry,
+        ggml_allspark_pool_alloc & borrow);
 #else
 struct ggml_allspark_graph_cache;
 struct ggml_allspark_graph_resources;
@@ -485,6 +550,13 @@ struct ggml_backend_allspark_context {
     // Runtime callbacks also used to test transfer submission and stream waits.
     decltype(&rtMemcpyAsync) memcpy_async = rtMemcpyAsync;
     decltype(&rtStreamSynchronize) synchronize_stream = rtStreamSynchronize;
+
+    /** @brief Marks the stream busy even if a transfer only partially submits. */
+    rtError_t copy_async(void * dst, const void * src, size_t size, rtMemcpyKind kind, rtStream_t target) {
+        GGML_ASSERT(target == stream);
+        pool.vmm.idle = false;
+        return memcpy_async(dst, src, size, kind, target);
+    }
 };
 
 /**
@@ -545,6 +617,15 @@ struct ggml_allspark_pool_alloc {
 #endif
         return block != nullptr;
     }
+
+    /**
+     * @brief Borrows scratch from the validated VA path or the ordinary pool.
+     * @param size Nonzero peak required by all users of this binding.
+     * @param use Ordinary or captured workspace.
+     * @param eligible True if all nonzero users accept virtual addresses.
+     * @return True if a workspace was acquired.
+     */
+    bool alloc_workspace(size_t size, ggml_allspark_pool_use use, bool eligible);
 
     /**
      * @brief Gets the stable pool record for a captured binding.

@@ -63,8 +63,12 @@ static const char * ggml_backend_allspark_get_name(ggml_backend_t backend) {
 bool ggml_allspark_wait(ggml_backend_allspark_context & ctx) {
     if (!ggml_allspark_check(rtSetDevice(ctx.device), "rtSetDevice", ctx.device) ||
         !ggml_allspark_check(ctx.synchronize_stream(ctx.stream), "rtStreamSynchronize", ctx.device)) {
+        ctx.pool.vmm.wait_failed = true;
+        ctx.pool.vmm.idle = false;
         return false;
     }
+    ctx.pool.vmm.wait_failed = false;
+    ctx.pool.vmm.idle = true;
     ctx.inflight.clear();
 #ifdef GGML_ALLSPARK_USE_GRAPH
     if (ctx.graph_cache) {
@@ -90,7 +94,21 @@ void ggml_allspark_synchronize(ggml_backend_allspark_context & ctx) {
         GGML_ABORT("AllSpark: cannot confirm completion on device %d, stream %p", ctx.device, ctx.stream);
     }
     ctx.pool.release_completed();
-    ctx.pool.trim(ctx.pool.cache_limit);
+    auto & vmm = ctx.pool.vmm;
+    const size_t limit = ctx.pool.cache_limit;
+    ctx.pool.trim(limit - std::min(limit, vmm.slot.capacity));
+#ifdef GGML_ALLSPARK_USE_GRAPH
+    if (vmm.quarantined && ctx.graph_cache) {
+        ctx.graph_cache->lru.remove_if([&](const auto & entry) {
+            return entry.resources->workspace == &vmm.slot;
+        });
+    }
+#endif
+    // Trim ordinary blocks first. Releasing a group can synchronize the device.
+    if ((vmm.quarantined || vmm.slot.capacity > limit - std::min(limit, ctx.pool.stats.reserved_bytes)) &&
+        vmm.slot.reclaimable() && !vmm.release()) {
+        GGML_ABORT("AllSpark: cannot release VMM workspace on device %d", ctx.device);
+    }
 }
 
 /**
@@ -115,6 +133,12 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
     auto * ctx = (ggml_backend_allspark_context *) backend->context;
     ggml_backend_allspark_synchronize(backend);
     const auto & stats = ctx->pool.stats;
+    const auto & vmm = ctx->pool.vmm;
+    if (vmm.provider) {
+        GGML_LOG_DEBUG("AllSpark: VMM[%d] va_bytes=%zu mapped_bytes=%zu peak_mapped=%zu graph_bytes=%zu growths=%zu fallbacks=%zu\n",
+                       ctx->device, vmm.slot.data ? vmm.limit : 0, vmm.slot.capacity, vmm.peak_mapped,
+                       vmm.graph_bytes(), vmm.growths, vmm.fallbacks);
+    }
     GGML_LOG_DEBUG("AllSpark: pool[%d] stream %p: hits=%zu allocations=%zu reserved=%zu peak=%zu trimmed=%zu oom_retries=%zu oom_retry_successes=%zu\n",
                    ctx->device, ctx->stream, stats.reuse_hits, stats.new_allocations, stats.reserved_bytes,
                    stats.peak_reserved_bytes, stats.trimmed_bytes, stats.oom_retries, stats.oom_retry_successes);
@@ -378,13 +402,16 @@ void ggml_allspark_graph_resources::pin(ggml_allspark_allocation * block) {
  *
  * @param peak Largest nonzero workspace request, in bytes.
  * @param borrow Temporary exclusive use during binding and submission.
+ * @param eligible Whether the prepared tasks support virtual addresses.
  * @return True if the workspace was acquired.
  */
-bool ggml_allspark_graph_resources::allocate_workspace(size_t peak, ggml_allspark_pool_alloc & borrow) {
+bool ggml_allspark_graph_resources::allocate_workspace(size_t peak, ggml_allspark_pool_alloc & borrow,
+        bool eligible) {
     GGML_ASSERT(!borrow.get() && !workspace);
-    if (!borrow.alloc(peak, GGML_ALLSPARK_WORKSPACE_ALIGNMENT, GGML_ALLSPARK_POOL_GRAPH)) {
+    if (!borrow.alloc_workspace(peak, GGML_ALLSPARK_POOL_GRAPH, eligible)) {
         return false;
     }
+    workspace_peak = peak;
     workspace = borrow.get();
     pin(workspace);
     return true;
@@ -599,12 +626,9 @@ static ggml_status ggml_allspark_graph_prepare(ggml_backend_allspark_context & c
     auto & cache = *ctx.graph_cache;
     const auto & nodes = cache.scratch;
     std::unordered_set<ggml_backend_buffer_t> buffers;
-    std::vector<size_t> sizes;
-    sizes.reserve(nodes.size());
     entry.nodes.reserve(nodes.size());
     auto & resources = *entry.resources;
     resources.ops.reserve(nodes.size());
-    size_t peak = 0;
     for (const auto & node : nodes) {
         auto * dst = graph->nodes[node.index];
         for (const auto * t : { dst, dst->src[0], dst->src[1], dst->src[2] }) {
@@ -625,6 +649,23 @@ static ggml_status ggml_allspark_graph_prepare(ggml_backend_allspark_context & c
         }
     }
 
+    return ggml_allspark_graph_bind_workspace(ctx, resources, borrow);
+}
+
+/**
+ * @brief Binds one address to every nonzero consumer before capture starts.
+ * @param ctx Backend owning the stream.
+ * @param resources Prepared ACLIB tasks and their retained bindings.
+ * @param borrow Temporary borrow through the first launch.
+ * @return Status of workspace selection and binding.
+ */
+ggml_status ggml_allspark_graph_bind_workspace(ggml_backend_allspark_context & ctx,
+        ggml_allspark_graph_resources & resources, ggml_allspark_pool_alloc & borrow) {
+    auto & cache = *ctx.graph_cache;
+    std::vector<size_t> sizes;
+    sizes.reserve(resources.ops.size());
+    size_t peak = 0;
+    bool eligible = ctx.pool.vmm.provider != nullptr;
     for (const auto & task : resources.ops) {
         int64_t bytes = 0;
         const auto status = cache.workspace_size(*task, bytes);
@@ -632,6 +673,7 @@ static ggml_status ggml_allspark_graph_prepare(ggml_backend_allspark_context & c
             GGML_LOG_ERROR("AllSpark: invalid graph workspace at task %zu, status %d\n", sizes.size(), (int) status);
             return GGML_STATUS_FAILED;
         }
+        eligible = eligible && (!bytes || task->supports_vmm());
         sizes.push_back((size_t) bytes);
         peak = std::max(peak, sizes.back());
     }
@@ -640,7 +682,7 @@ static ggml_status ggml_allspark_graph_prepare(ggml_backend_allspark_context & c
         return GGML_STATUS_SUCCESS;
     }
     // Every task finishes using scratch before the next task on this stream.
-    if (!resources.allocate_workspace(peak, borrow)) {
+    if (!resources.allocate_workspace(peak, borrow, eligible)) {
         return GGML_STATUS_ALLOC_FAILED;
     }
     for (size_t i = 0; i < sizes.size(); ++i) {
@@ -664,7 +706,7 @@ static ggml_status ggml_allspark_graph_prepare(ggml_backend_allspark_context & c
  * @param entry Candidate with stable descriptors and workspace.
  * @return True only after a successful end and instantiation.
  */
-static bool ggml_allspark_graph_capture(ggml_backend_allspark_context & ctx, ggml_allspark_graph_resources & entry) {
+bool ggml_allspark_graph_capture(ggml_backend_allspark_context & ctx, ggml_allspark_graph_resources & entry) {
     if (!ggml_allspark_check(rtStreamBeginCapture(ctx.stream), "rtStreamBeginCapture", ctx.device)) {
         GGML_ABORT("AllSpark: unknown capture state on device %d", ctx.device);
     }
@@ -707,7 +749,7 @@ static bool ggml_allspark_graph_capture(ggml_backend_allspark_context & ctx, ggm
  * @param borrow First-launch workspace, empty for a cache hit.
  * @return True on successful asynchronous submission.
  */
-static bool ggml_allspark_graph_launch(ggml_backend_allspark_context & ctx, ggml_allspark_graph & entry,
+bool ggml_allspark_graph_launch(ggml_backend_allspark_context & ctx, ggml_allspark_graph & entry,
         ggml_allspark_pool_alloc & borrow) {
     auto & cache = *ctx.graph_cache;
     auto & resources = *entry.resources;
@@ -716,6 +758,7 @@ static bool ggml_allspark_graph_launch(ggml_backend_allspark_context & ctx, ggml
         ctx.inflight_graphs.push_back(entry.resources);
         resources.pending = true;
     }
+    ctx.pool.vmm.idle = false;
     cache.launch_failed = true;
     if (replay) {
         if (!resources.replay_event &&
@@ -789,6 +832,11 @@ static std::optional<ggml_status> ggml_allspark_try_graph(ggml_backend_allspark_
         ggml_allspark_pool_alloc borrow(ctx);
         std::list<ggml_allspark_graph> candidate;
         if (it != cache.lru.end()) {
+            const auto * workspace = it->resources->workspace;
+            if (workspace && (workspace->capacity < it->resources->workspace_peak ||
+                (workspace == &ctx.pool.vmm.slot && (ctx.pool.vmm.quarantined || ctx.pool.vmm.wait_failed)))) {
+                return std::nullopt;
+            }
             const auto & blocks = it->resources->blocks;
             GGML_ASSERT(&it->resources->pool == &ctx.pool);
             if (std::any_of(blocks.begin(), blocks.end(), [](const auto * block) { return block->used; })) {
@@ -1426,7 +1474,7 @@ static void ggml_allspark_submit_copy(ggml_backend_allspark_context & ctx, void 
     }
 #endif
     if (!ggml_allspark_check(rtSetDevice(ctx.device), "rtSetDevice", ctx.device) ||
-        !ggml_allspark_check(ctx.memcpy_async(dst, src, size, kind, ctx.stream), operation, ctx.device)) {
+        !ggml_allspark_check(ctx.copy_async(dst, src, size, kind, ctx.stream), operation, ctx.device)) {
         GGML_ABORT("AllSpark: %s submission failed on device %d, size %zu", operation, ctx.device, size);
     }
 }
@@ -1839,6 +1887,9 @@ static ggml_backend_t ggml_backend_allspark_device_init(ggml_backend_dev_t dev, 
         auto ctx = std::make_unique<ggml_backend_allspark_context>();
         ctx->device          = dev_ctx->device;
         ctx->pool.cache_limit = config.pool_limit;
+        if (!ctx->pool.vmm.init(ctx->device)) {
+            return nullptr;
+        }
 #ifdef GGML_ALLSPARK_USE_GRAPH
         if (config.graph && config.graph_capacity) {
             ctx->graph_cache = std::make_shared<ggml_allspark_graph_cache>();
