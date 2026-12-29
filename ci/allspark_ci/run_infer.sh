@@ -93,6 +93,13 @@ check_host() {
     card_args+=(--pcie "$pcie")
     printf '[PASS] PCIe device %s and Host SSH configuration\n' "$pcie"
     [[ -c "$pcie" ]] || preflight_fail "missing device: $pcie"
+    driver_args=()
+    if [[ -e /sys/module/nnp_host/refcnt ]]; then
+        for device in "/dev/npu$card_index" /dev/nxmap; do
+            [[ -c "$device" ]] || preflight_fail "missing device: $device"
+            driver_args+=(--device "$device")
+        done
+    fi
     for device in /dev/nxc2c_pcie_ctrl /dev/dma_heap/system /dev/udmabuf; do
         [[ -c "$device" ]] || preflight_fail "missing device: $device"
     done
@@ -120,7 +127,7 @@ if [[ "$action" == doctor ]]; then
     lock_card
     python3 -B "$here/script/infer_card_config.py" "${card_args[@]}" --mode check \
         || preflight_fail "read-only Device Runtime check failed"
-    printf '[PASS] Card idle, SSH and board Python available, active Kernel Buffer 256 MiB\n'
+    printf '[PASS] Card idle, SSH and board Python available, Device Runtime preflight complete\n'
     exit 0
 fi
 
@@ -201,7 +208,7 @@ lock_card
 
 # The Test container stays available for manifest verification and reporting.
 container=$(docker run "${common_args[@]}" -d --name "ggml-infer-${preflight_dir##*.}-test" --ulimit core=0 \
-    --device "$pcie" --device /dev/nxc2c_pcie_ctrl \
+    --device "$pcie" --device /dev/nxc2c_pcie_ctrl "${driver_args[@]}" \
     --device /dev/dma_heap/system --device /dev/udmabuf \
     -v "$idk:$idk:ro" "${preflight_mount[@]}" \
     -e "GX815P_HOST_IDK_ROOT=$idk" -e "ALLSPARK_CARD_CONFIG_REPORT=$container_report" \

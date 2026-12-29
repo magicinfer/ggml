@@ -2,6 +2,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "test-allspark-binary.h"
 
 #include <array>
 #include <cstdio>
@@ -31,9 +32,11 @@ int main() {
     auto * device = ggml_backend_dev_by_name("allspark:0");
     auto * cpu_device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!device || !cpu_device) return 1;
+    if (!check_binary_types(device, ggml_sub, ggml_sub_inplace)) return 1;
     ggml_backend_ptr backend(ggml_backend_dev_init(device, nullptr));
     ggml_backend_ptr cpu(ggml_backend_dev_init(cpu_device, nullptr));
     if (!backend || !cpu) return 1;
+    if (!check_binary_views(backend.get(), cpu.get(), ggml_sub_inplace)) return 1;
     test_graph actual(backend.get());
     test_graph reference(cpu.get());
     if (!actual.buffer || !reference.buffer || !ggml_backend_dev_supports_op(device, actual.output)) return 1;

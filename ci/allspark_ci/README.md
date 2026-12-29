@@ -75,13 +75,23 @@ Both hardware targets select the Runtime before starting the first test. See `ru
 # 只检查 Host 工具、设备、IDK、镜像和密码文件，不登录板端
 bash ci/allspark_ci/run_infer.sh check-host --run-dir "$PWD/out/infer-host-check"
 
-# 获取物理卡锁后通过 SSH 只读检查当前生效的 profile
+# 获取物理卡锁后只读检查进程、SSH 和适用的 Kernel Buffer 配置
 bash ci/allspark_ci/run_infer.sh doctor
+
+# Jenkins infer-b 使用 C2C 板端地址
+ALLSPARK_INFER_DEVICE_HOST=192.168.21.10 bash ci/allspark_ci/run_infer.sh doctor
 ```
 
-### Kernel Buffer 策略
+### 进程检查与 Kernel Buffer 策略
 
-正式 Test 持卡锁校验交接包并检查 chip 0 没有运行中的 `npu_worker`，随后通过 SSH 在板端执行 `infer_device_runtime.py`，读取 `/etc/config/art/async_copy_buffer_config.json`。同机 Build/Test 在下载和编译前先做 Host 检查。若 Build 成功后 Test 失败，可在相同提交和 Host 环境下使用日志中的重试命令复用原交接包。
+同机 Build/Test 在下载和编译前先做 Host 检查。若 Build 成功后 Test 失败，可在相同提交和 Host 环境下使用日志中的重试命令复用原交接包。
+
+正式 Test 持卡锁校验交接包。Test 和 `doctor` 都在持锁后按 Host 驱动检查卡是否空闲。
+
+- 旧版使用 `npu-smi info -t process`，仅在命令成功且明确报告没有 `npu_worker` 时继续。
+- IDK 1.3.0 的 Host NSMI 2.0 不支持该进程查询。存在 `/sys/module/nnp_host/refcnt` 时，要求该单卡 Host 的驱动引用数为 0，并用 `npu-smi info -t boot-id` 核对 SSH 板端的启动 ID。板端 Python 读取 `/proc/<pid>/comm`。发现 `npu_worker` 或 `infer_service`、无法读取进程表或启动 ID 不符时停止。Test 容器额外映射对应的 `/dev/npu<N>` 和 `/dev/nxmap`。
+
+随后通过 SSH 在板端读取 `/etc/config/art/async_copy_buffer_config.json`。使用 Host 驱动且板端 `/etc/manifest/build_info.json` 确认为 IDK 1.3.0 或以上发布版时，若文件不存在，报告 `kernel_buffer=not_applicable`，不创建文件，也不报告已验证 256 MiB。旧版缺失文件仍报错。配置存在时执行以下策略。
 
 - `ALLSPARK_INFER_KERNEL_BUFFER_MODE=apply` 为正式 Test 的默认策略。按 PyTorch Infer 的要求将所有 profile 的 `kernelbuffer_size` 设为整数 256 MiB。需要修改时保留原配置备份、属主和权限，原子替换并回读。回读失败时尝试恢复原配置并终止测试。测试成功后保留更新后的配置。
 - `ALLSPARK_INFER_KERNEL_BUFFER_MODE=check` 只读检查生效的 profile，按进程名、板端环境指定的 profile、`default` 的顺序选择。可通过 `ALLSPARK_INFER_WORKER` 覆盖默认进程名 `npu_worker`，`ALLSPARK_INFER_PROFILE` 填写板端启动器设置的 `RUNTIME_ASYNC_COPY_BUFFER_CONFIG_PROFILE`。选中的值不是 256 MiB 时退出 2。`doctor` 始终使用此策略。

@@ -74,6 +74,7 @@ struct ggml_allspark_binary_plan {
     std::array<size_t, 3> span_bytes{};
     std::array<allspark::aclib::DataType, 3> dtypes{};
     std::array<size_t, 3> element_sizes{};
+    std::array<bool, 3> pack{}; // Dense scratch for irregular views, in operand order.
     bool use_div_true = false; // Cleared before staging an overlapping output.
 };
 
@@ -153,10 +154,21 @@ bool ggml_allspark_nbytes(const ggml_tensor * tensor, size_t & size);
 bool ggml_allspark_storage_layout(const ggml_tensor * tensor, bool write, size_t & span);
 
 /**
+ * @brief Validates ACC and SET and describes the writable patch in bytes.
+ *
+ * @param dst A possibly unallocated ACC or SET node.
+ * @param target Local descriptor with destination strides and byte offset.
+ * The caller binds the device address after checking storage.
+ * @return True for in-bounds, disjoint destination rows.
+ */
+bool ggml_allspark_prepare_patch(const ggml_tensor * dst, ggml_tensor & target);
+
+/**
  * @brief Prepares ACLIB layouts and byte spans for a binary element-wise node.
  *
  * Maps each representable scalar operand type independently.
  * Src1 must repeat to src0, and dst must have the shape of src0.
+ * Irregular views use dense layouts for packed device storage.
  * Block-quantized ADD requires equal shapes and binds layouts at submission.
  *
  * @param tensor The binary destination tensor with its two sources.

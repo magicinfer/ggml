@@ -3,10 +3,16 @@
 #include "allspark_ops.h"
 #include "op_tensor.h"
 
+#include <algorithm>
+#include <atomic>
 #include <charconv>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -127,8 +133,6 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
-        case GGML_OP_WIN_UNPART:
-            return ggml_allspark_win_unpart(ctx, dst);
         case GGML_OP_TIMESTEP_EMBEDDING:
             return ggml_allspark_timestep_embedding(ctx, dst);
         case GGML_OP_COUNT_EQUAL:
@@ -322,7 +326,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
  *
  * @param backend The backend instance owning the execution stream.
  * @param graph The computation graph to submit.
- * @return GGML_STATUS_FAILED on a rejected GET_ROWS or SET_ROWS, otherwise GGML_STATUS_SUCCESS.
+ * @return GGML_STATUS_FAILED on recoverable submission errors, otherwise
+ * GGML_STATUS_SUCCESS. Earlier operations may already be queued.
  */
 static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto & ctx = *(ggml_backend_allspark_context *) backend->context;
@@ -336,20 +341,33 @@ static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backe
             !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
             continue;
         }
+        const bool recoverable = node->op == GGML_OP_ACC || node->op == GGML_OP_SOFT_MAX ||
+            node->op == GGML_OP_ADD || node->op == GGML_OP_SUB || node->op == GGML_OP_MUL ||
+            node->op == GGML_OP_DIV || node->op == GGML_OP_SET || node->op == GGML_OP_CPY;
         try {
             const bool ok = ggml_allspark_compute_forward(ctx, node);
             if (!ok) {
                 GGML_LOG_ERROR("AllSpark: compute failed for %s (%s) on device %d, stream %p\n",
                                node->name, ggml_op_name(node->op), ctx.device, ctx.stream);
-                if (node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_SET_ROWS) {
+                if (recoverable || node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_SET_ROWS) {
                     return GGML_STATUS_FAILED;
                 }
             }
             GGML_ASSERT(ok);
         } catch (const std::exception & e) {
+            if (recoverable) {
+                GGML_LOG_ERROR("AllSpark: exception computing %s (%s) on device %d, stream %p: %s\n",
+                               node->name, ggml_op_name(node->op), ctx.device, ctx.stream, e.what());
+                return GGML_STATUS_FAILED;
+            }
             GGML_ABORT("AllSpark: exception computing %s (%s) on device %d, stream %p: %s",
                        node->name, ggml_op_name(node->op), ctx.device, ctx.stream, e.what());
         } catch (...) {
+            if (recoverable) {
+                GGML_LOG_ERROR("AllSpark: exception computing %s (%s) on device %d, stream %p\n",
+                               node->name, ggml_op_name(node->op), ctx.device, ctx.stream);
+                return GGML_STATUS_FAILED;
+            }
             GGML_ABORT("AllSpark: exception computing %s (%s) on device %d, stream %p",
                        node->name, ggml_op_name(node->op), ctx.device, ctx.stream);
         }
@@ -381,6 +399,18 @@ bool ggml_backend_is_allspark(ggml_backend_t backend) {
 }
 
 // buffer
+
+/**
+ * @brief Holds the stable metadata and buffer type of a registered AllSpark
+ * device.
+ */
+struct ggml_backend_allspark_device_context {
+    int device;
+    std::string name;
+    std::string description;
+    ggml_backend_buffer_type buffer_type;
+    std::atomic<size_t> buffer_bytes{0};
+};
 
 /**
  * @brief Holds the owned runtime allocation and size of an AllSpark buffer.
@@ -495,6 +525,8 @@ static void ggml_backend_allspark_buffer_free_buffer(ggml_backend_buffer_t buffe
         !ggml_allspark_check(rtFree(ctx->data), "rtFree", ctx->device))) {
         GGML_ABORT("AllSpark: cannot free buffer on device %d", ctx->device);
     }
+    auto * dev_ctx = (ggml_backend_allspark_device_context *) buffer->buft->context;
+    dev_ctx->buffer_bytes.fetch_sub(ctx->size, std::memory_order_relaxed);
     delete ctx;
 }
 
@@ -695,7 +727,8 @@ static const char * ggml_backend_allspark_buffer_type_get_name(ggml_backend_buff
  * @return The allocated buffer, or nullptr on failure.
  */
 static ggml_backend_buffer_t ggml_backend_allspark_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    const int device = *(int *) buft->context;
+    auto * dev_ctx = (ggml_backend_allspark_device_context *) buft->context;
+    const int device = dev_ctx->device;
     std::unique_ptr<ggml_backend_allspark_buffer_context> ctx;
     try {
         ctx = std::make_unique<ggml_backend_allspark_buffer_context>();
@@ -716,6 +749,7 @@ static ggml_backend_buffer_t ggml_backend_allspark_buffer_type_alloc_buffer(ggml
             }
         }
         ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, ggml_backend_allspark_buffer_interface, ctx.get(), size);
+        dev_ctx->buffer_bytes.fetch_add(size, std::memory_order_relaxed);
         ctx.release();
         return buffer;
     } catch (const std::exception & e) {
@@ -915,17 +949,6 @@ static const ggml_backend_i ggml_backend_allspark_interface = {
 // device
 
 /**
- * @brief Holds the stable metadata and buffer type of a registered AllSpark
- * device.
- */
-struct ggml_backend_allspark_device_context {
-    int device;
-    std::string name;
-    std::string description;
-    ggml_backend_buffer_type buffer_type;
-};
-
-/**
  * @brief Retrieves an AllSpark device's registered name.
  *
  * @param dev The registered device.
@@ -947,6 +970,104 @@ static const char * ggml_backend_allspark_device_get_description(ggml_backend_de
     return ctx->description.c_str();
 }
 
+namespace ggml_allspark {
+
+void memory_info::constrain(size_t limit, size_t used) {
+    total = std::min(total, limit);
+    free = std::min(free, used < limit ? limit - used : 0);
+}
+
+memory_info host_memory(std::istream & input) {
+    memory_info info;
+    bool available = false;
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream row(line);
+        std::string key, unit;
+        size_t kb;
+        if (!(row >> key >> kb >> unit) || unit != "kB" || kb > SIZE_MAX / 1024) {
+            continue;
+        }
+        if (key == "MemTotal:") {
+            info.total = kb * 1024;
+        } else if (key == "MemAvailable:") {
+            info.free = kb * 1024;
+            available = true;
+        }
+        if (info.total && available) {
+            info.free = std::min(info.free, info.total);
+            return info;
+        }
+    }
+    return {};
+}
+
+// A container may mount its own cgroup at the root. Also check visible ancestors
+// of nested process cgroups, since the tightest headroom can be at any level.
+static void constrain_cgroup(memory_info & info, const std::string & root, std::string path, bool v2) {
+    const char * max_file = v2 ? "/memory.max" : "/memory.limit_in_bytes";
+    const char * use_file = v2 ? "/memory.current" : "/memory.usage_in_bytes";
+    if (path.find("/..") != std::string::npos) {
+        path.clear();
+    }
+    for (;;) {
+        size_t limit, used;
+        // The v2 value "max" is not numeric. The v1 unlimited sentinel is very large.
+        if (std::ifstream(root + path + max_file) >> limit) {
+            if (!(std::ifstream(root + path + use_file) >> used)) {
+                info = {};
+                return;
+            }
+            info.constrain(limit, used);
+        }
+        if (path.empty() || path == "/") {
+            break;
+        }
+        path.erase(path.rfind('/'));
+    }
+}
+
+memory_info sim_memory(size_t allocated, size_t device_limit, const char * limit_mib) {
+    // ESL's MapCudaSpace uses a 32 GiB range even on hosts with much more RAM.
+    constexpr size_t mib = 1024 * 1024;
+    size_t capacity = 32768 * mib;
+    if (device_limit) {
+        capacity = std::min(capacity, device_limit);
+    }
+    if (limit_mib && *limit_mib) {
+        size_t value;
+        const char * end = limit_mib + std::char_traits<char>::length(limit_mib);
+        const auto parsed = std::from_chars(limit_mib, end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !value || value > SIZE_MAX / mib) {
+            return {};
+        }
+        capacity = std::min(capacity, value * mib);
+    }
+
+    std::ifstream meminfo("/proc/meminfo");
+    memory_info info = host_memory(meminfo);
+    info.constrain(capacity, allocated);
+
+    std::ifstream groups("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(groups, line)) {
+        const auto first = line.find(':');
+        const auto last = line.find(":/");
+        if (first == std::string::npos || last == std::string::npos || last <= first) {
+            continue;
+        }
+        const auto controllers = line.substr(first + 1, last - first - 1);
+        if (controllers.empty()) {
+            constrain_cgroup(info, "/sys/fs/cgroup", line.substr(last + 1), true);
+        } else if (("," + controllers + ",").find(",memory,") != std::string::npos) {
+            constrain_cgroup(info, "/sys/fs/cgroup/memory", line.substr(last + 1), false);
+        }
+    }
+    return info;
+}
+
+} // namespace ggml_allspark
+
 /**
  * @brief Queries the free and total memory of an AllSpark device.
  *
@@ -963,8 +1084,40 @@ static void ggml_backend_allspark_device_get_memory(ggml_backend_dev_t dev, size
     if (!ggml_allspark_check(rtSetDevice(ctx->device), "rtSetDevice", ctx->device)) {
         return;
     }
-    if (!ggml_allspark_check(rtMemGetInfo(free, total), "rtMemGetInfo", ctx->device)) {
-        *free = *total = 0;
+    rtNpuMemInfo info{};
+    const auto status = rtNpuMemGetInfo(&info);
+    if (status == rtSuccess) {
+        if (info.npuTotal && info.npuFree <= info.npuTotal) {
+            *free = info.npuFree;
+            *total = info.npuTotal;
+        } else {
+            GGML_LOG_ERROR("AllSpark: invalid NPU memory on device %d: %zu free of %zu\n",
+                           ctx->device, info.npuFree, info.npuTotal);
+        }
+        return;
+    }
+
+    // Only the simulator can use host RAM. Never substitute it for a failed hardware query.
+    const char * sim = std::getenv("ALLSPARK_SIM_HOME");
+    if (!sim || !*sim) {
+        sim = std::getenv("SIM_V212_HOME");
+    }
+    if (status != rtErrorNotYetImplemented || !sim || !*sim) {
+        ggml_allspark_check(status, "rtNpuMemGetInfo", ctx->device);
+        return;
+    }
+    try {
+        rtDeviceProp props{};
+        const size_t limit = rtGetDeviceProperties(&props, ctx->device) == rtSuccess ? props.totalGlobalMem : 0;
+        const auto estimate = ggml_allspark::sim_memory(ctx->buffer_bytes.load(std::memory_order_relaxed),
+                                                       limit, std::getenv("GGML_ALLSPARK_SIM_MEMORY_MIB"));
+        *free = estimate.free;
+        *total = estimate.total;
+        if (!*total) {
+            GGML_LOG_ERROR("AllSpark: cannot estimate SIM memory, check /proc and GGML_ALLSPARK_SIM_MEMORY_MIB\n");
+        }
+    } catch (const std::exception & e) {
+        GGML_LOG_ERROR("AllSpark: cannot estimate SIM memory: %s\n", e.what());
     }
 }
 
@@ -1126,8 +1279,6 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
-        case GGML_OP_WIN_UNPART:
-            return ggml_allspark_supports_win_unpart(op);
         case GGML_OP_TIMESTEP_EMBEDDING:
             return ggml_allspark_supports_timestep_embedding(op);
         case GGML_OP_COUNT_EQUAL:
@@ -1200,11 +1351,6 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_mul_mat(op);
         case GGML_OP_CPY:
             return ggml_allspark_supports_cpy(op);
-        case GGML_OP_ADD: {
-            ggml_allspark_binary_plan plan;
-            return ggml_allspark_prepare_binary(op, plan);
-        }
-
         case GGML_OP_SCALE:
             return ggml_allspark_supports_scale(op);
         case GGML_OP_CONT:
@@ -1315,39 +1461,12 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             ggml_allspark_unary_plan plan;
             return ggml_allspark_prepare_unary(op, plan);
         }
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
         case GGML_OP_DIV: {
             ggml_allspark_binary_plan plan;
             return ggml_allspark_prepare_binary(op, plan);
-        }
-        case GGML_OP_MUL:
-        case GGML_OP_SUB: {
-            ggml_allspark_binary_plan plan;
-            if (!ggml_allspark_prepare_binary(op, plan)) {
-                return false;
-            }
-            const ggml_type left = op->src[0]->type;
-            const ggml_type right = op->src[1]->type;
-            ggml_type common = left;
-            if (left != right) {
-                if (left == GGML_TYPE_F32 || right == GGML_TYPE_F32 ||
-                    (left == GGML_TYPE_F16 && right == GGML_TYPE_BF16) ||
-                    (left == GGML_TYPE_BF16 && right == GGML_TYPE_F16)) {
-                    common = GGML_TYPE_F32;
-                } else if (left == GGML_TYPE_F16 || right == GGML_TYPE_F16) {
-                    common = GGML_TYPE_F16;
-                } else if (left == GGML_TYPE_BF16 || right == GGML_TYPE_BF16) {
-                    common = GGML_TYPE_BF16;
-                } else {
-                    common = ggml_type_size(left) >= ggml_type_size(right) ? left : right;
-                }
-            }
-            if (op->op == GGML_OP_SUB) {
-                const bool left_float = left == GGML_TYPE_F32 || left == GGML_TYPE_F16 || left == GGML_TYPE_BF16;
-                const bool common_float = common == GGML_TYPE_F32 || common == GGML_TYPE_F16 || common == GGML_TYPE_BF16;
-                return op->type == left && (left_float || !common_float);
-            }
-            return common == op->type || (op->op == GGML_OP_MUL &&
-                   (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16) && common == GGML_TYPE_F32);
         }
 
         default:
@@ -1470,7 +1589,7 @@ ggml_backend_reg_t ggml_backend_allspark_reg(void) {
                     dev_ctx->buffer_type = ggml_backend_buffer_type{
                         /* .iface   = */ ggml_backend_allspark_buffer_type_interface,
                         /* .device  = */ dev.get(),
-                        /* .context = */ &dev_ctx->device,
+                        /* .context = */ dev_ctx.get(),
                     };
                     ctx->device_contexts.push_back(std::move(dev_ctx));
                     ctx->devices.push_back(std::move(dev));
