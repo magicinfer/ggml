@@ -545,6 +545,7 @@ int main() {
     ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
     ggml_backend_ptr cpu(ggml_backend_dev_init(cpu_dev, nullptr));
     if (!backend || !cpu) return 1;
+    if (!check_binary_views(backend.get(), cpu.get(), ggml_add_inplace)) return 1;
     test_graph actual(backend.get());
     test_graph reference(cpu.get());
     if (!actual.buffer || !reference.buffer || !ggml_backend_dev_supports_op(dev, actual.y)) return 1;

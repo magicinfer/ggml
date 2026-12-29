@@ -4,8 +4,10 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 
+#include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#include <vector>
 
 /**
  * @brief Checks the supported input pairs for binary operations that preserve the left type.
@@ -37,4 +39,83 @@ static bool check_binary_types(ggml_backend_dev_t device, decltype(&ggml_add) op
         }
     }
     return ok;
+}
+
+/**
+ * @brief Exercises in-place arithmetic on views of a device-produced tensor.
+ *
+ * Check disjoint interleaved rows, a repeated input with overlapping rows,
+ * and a partially aliased right operand against the original input values.
+ *
+ * @param device AllSpark backend producing the base tensor.
+ * @param cpu Fallback backend.
+ * @param inplace Binary in-place constructor.
+ * @return True if all valid views execute on device and preserve gaps.
+ */
+static bool check_binary_views(ggml_backend_t device, ggml_backend_t cpu, decltype(&ggml_add) inplace) {
+    enum class layout { INTERLEAVED, REPEATED, ALIASED };
+    for (auto kind : { layout::INTERLEAVED, layout::REPEATED, layout::ALIASED }) {
+        ggml_context_ptr inputs(ggml_init({ 2 * ggml_tensor_overhead(), nullptr, true }));
+        ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+        if (!inputs || !ctx) return false;
+        auto * a = ggml_new_tensor_2d(inputs.get(), GGML_TYPE_F32, 64, 8);
+        auto * b = ggml_dup_tensor(inputs.get(), a);
+        ggml_set_input(a);
+        ggml_set_input(b);
+        auto * x = ggml_add(ctx.get(), a, b);
+        const int plane = kind == layout::INTERLEAVED ? 96 : 192;
+        const int offset = kind == layout::ALIASED ? 16 : 0;
+        const int width = kind == layout::REPEATED ? 16 : 32;
+        const int stride = kind == layout::REPEATED ? 8 : 64;
+        auto * lhs = ggml_view_3d(ctx.get(), x, 32, 3, 2, x->nb[1], plane * sizeof(float), offset * sizeof(float));
+        auto * rhs = ggml_view_3d(ctx.get(), offset ? x : b, width, 3, 2, stride * sizeof(float), x->nb[1] * 3, 0);
+        auto * out = inplace(ctx.get(), lhs, rhs);
+        auto * invalid = ggml_view_3d(ctx.get(), x, 32, 3, 2, x->nb[1], 80 * sizeof(float), 0);
+        if (ggml_backend_supports_op(device, inplace(ctx.get(), invalid, rhs))) return false;
+        ggml_set_output(out);
+        auto * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, out);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(inputs.get(), device));
+        ggml_backend_t backends[] = { device, cpu };
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true));
+        if (!buffer || !sched || !ggml_backend_supports_op(device, out) ||
+            !ggml_backend_sched_alloc_graph(sched.get(), graph) || !ggml_backend_supports_op(device, out) ||
+            ggml_backend_sched_get_n_splits(sched.get()) != 1 ||
+            ggml_backend_sched_get_tensor_backend(sched.get(), out) != device || out->data != lhs->data) {
+            return false;
+        }
+
+        std::vector<float> av(512), bv(512), expected(512), actual(512);
+        for (size_t i = 0; i < av.size(); ++i) {
+            av[i] = 1.0f + float(i % 19) / 8;
+            bv[i] = 1.0f + float(i % 13) / 4;
+            expected[i] = av[i] + bv[i];
+        }
+        ggml_backend_tensor_set(a, av.data(), 0, ggml_nbytes(a));
+        ggml_backend_tensor_set(b, bv.data(), 0, ggml_nbytes(b));
+        if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) return false;
+        ggml_backend_tensor_get(x, actual.data(), 0, ggml_nbytes(x));
+        for (int row = 0; row < 6; ++row) {
+            for (int col = 0; col < 32; ++col) {
+                const int i = offset + row / 3 * plane + row % 3 * 64 + col;
+                const int j = row / 3 * 192 + row % 3 * stride + col % width;
+                const float value = offset ? av[j] + bv[j] : bv[j];
+                switch (out->op) {
+                    case GGML_OP_ADD: expected[i] += value; break;
+                    case GGML_OP_SUB: expected[i] -= value; break;
+                    case GGML_OP_MUL: expected[i] *= value; break;
+                    case GGML_OP_DIV: expected[i] /= value; break;
+                    default: return false;
+                }
+            }
+        }
+        for (size_t i = 0; i < actual.size(); ++i) {
+            if (!std::isfinite(actual[i]) || std::fabs(actual[i] - expected[i]) > 1e-5f) {
+                fprintf(stderr, "%s view %d at %zu: got %g, expected %g\n",
+                        ggml_op_name(out->op), int(kind), i, actual[i], expected[i]);
+                return false;
+            }
+        }
+    }
+    return true;
 }

@@ -322,7 +322,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
  *
  * @param backend The backend instance owning the execution stream.
  * @param graph The computation graph to submit.
- * @return GGML_STATUS_FAILED on a rejected GET_ROWS or SET_ROWS, otherwise GGML_STATUS_SUCCESS.
+ * @return GGML_STATUS_FAILED on recoverable submission errors, otherwise
+ * GGML_STATUS_SUCCESS. Earlier operations may already be queued.
  */
 static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto & ctx = *(ggml_backend_allspark_context *) backend->context;
@@ -336,20 +337,33 @@ static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backe
             !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
             continue;
         }
+        const bool recoverable = node->op == GGML_OP_ACC || node->op == GGML_OP_SOFT_MAX ||
+            node->op == GGML_OP_ADD || node->op == GGML_OP_SUB || node->op == GGML_OP_MUL ||
+            node->op == GGML_OP_DIV || node->op == GGML_OP_SET || node->op == GGML_OP_CPY;
         try {
             const bool ok = ggml_allspark_compute_forward(ctx, node);
             if (!ok) {
                 GGML_LOG_ERROR("AllSpark: compute failed for %s (%s) on device %d, stream %p\n",
                                node->name, ggml_op_name(node->op), ctx.device, ctx.stream);
-                if (node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_SET_ROWS) {
+                if (recoverable || node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_SET_ROWS) {
                     return GGML_STATUS_FAILED;
                 }
             }
             GGML_ASSERT(ok);
         } catch (const std::exception & e) {
+            if (recoverable) {
+                GGML_LOG_ERROR("AllSpark: exception computing %s (%s) on device %d, stream %p: %s\n",
+                               node->name, ggml_op_name(node->op), ctx.device, ctx.stream, e.what());
+                return GGML_STATUS_FAILED;
+            }
             GGML_ABORT("AllSpark: exception computing %s (%s) on device %d, stream %p: %s",
                        node->name, ggml_op_name(node->op), ctx.device, ctx.stream, e.what());
         } catch (...) {
+            if (recoverable) {
+                GGML_LOG_ERROR("AllSpark: exception computing %s (%s) on device %d, stream %p\n",
+                               node->name, ggml_op_name(node->op), ctx.device, ctx.stream);
+                return GGML_STATUS_FAILED;
+            }
             GGML_ABORT("AllSpark: exception computing %s (%s) on device %d, stream %p",
                        node->name, ggml_op_name(node->op), ctx.device, ctx.stream);
         }

@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -56,11 +57,49 @@ static bool check_set(ggml_backend_t device, ggml_backend_t cpu, ggml_type type,
     return actual == (inplace ? expected : input_data);
 }
 
+/**
+ * @brief Exercises a shared view and independently bound output storage.
+ *
+ * @param device AllSpark backend.
+ * @param inplace Select an aliased patch or a separate base copy.
+ * @return True if the result contains the patch as read before writing.
+ */
+static bool check_patch_overlap(ggml_backend_t device, bool inplace) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    if (!ctx) return false;
+    auto * base = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 64);
+    auto * patch = inplace ? ggml_view_1d(ctx.get(), base, 32, 0) : ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 32);
+    auto * out = inplace ? ggml_set_1d_inplace(ctx.get(), base, patch, 16 * sizeof(float))
+                         : ggml_set_1d(ctx.get(), base, patch, 16 * sizeof(float));
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_buffer(device, 2 * ggml_nbytes(base)));
+    if (!buffer) return false;
+    auto * ptr = static_cast<char *>(ggml_backend_buffer_get_base(buffer.get()));
+    if (ggml_backend_tensor_alloc(buffer.get(), base, ptr) != GGML_STATUS_SUCCESS) return false;
+    if (inplace) {
+        if (ggml_backend_view_init(patch) != GGML_STATUS_SUCCESS ||
+            ggml_backend_view_init(out) != GGML_STATUS_SUCCESS) return false;
+    } else if (ggml_backend_tensor_alloc(buffer.get(), out, ptr + ggml_nbytes(base)) != GGML_STATUS_SUCCESS ||
+               ggml_backend_tensor_alloc(buffer.get(), patch, out->data) != GGML_STATUS_SUCCESS) return false;
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    std::vector<float> expected(64), actual(64), values(32);
+    for (size_t i = 0; i < expected.size(); ++i) expected[i] = float(i);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = float(i + 100);
+    ggml_backend_tensor_set(base, expected.data(), 0, ggml_nbytes(base));
+    ggml_backend_tensor_set(patch, values.data(), 0, ggml_nbytes(patch));
+    if (inplace) std::copy(values.begin(), values.end(), expected.begin());
+    if (!ggml_backend_supports_op(device, out) || ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_tensor_get(out, actual.data(), 0, ggml_nbytes(out));
+    std::copy(values.begin(), values.end(), expected.begin() + 16);
+    return actual == expected;
+}
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_ptr device(ggml_backend_init_by_name("allspark:0", nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     if (!device || !cpu) return 1;
+    if (!check_patch_overlap(device.get(), false) || !check_patch_overlap(device.get(), true)) return 1;
     bool f32 = true, i32 = true;
     for (set_api api : { set_api::GENERAL, set_api::SET_1D, set_api::SET_2D }) {
         const char * name = api == set_api::GENERAL ? "ggml_set" : api == set_api::SET_1D ? "ggml_set_1d" : "ggml_set_2d";

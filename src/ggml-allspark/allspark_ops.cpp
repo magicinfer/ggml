@@ -655,108 +655,90 @@ bool ggml_allspark_round(ggml_backend_allspark_context & ctx, ggml_tensor * dst)
 }
 
 /**
- * @brief Checks ACC metadata for F32 accumulation into a subview.
+ * @brief Checks F32 ACC bounds and prevents conflicting target writes.
+ *
+ * A patch may overlap the target because submission snapshots its reads.
+ *
  * @param dst The accumulation node and its two inputs.
  * @return True when the ACLIB descriptors are representable.
  */
 bool ggml_allspark_supports_acc(const ggml_tensor * dst) {
-    if (!dst || !dst->src[0] || !dst->src[1] || dst->type != GGML_TYPE_F32 ||
-        dst->src[0]->type != GGML_TYPE_F32 || dst->src[1]->type != GGML_TYPE_F32 ||
-        !ggml_are_same_shape(dst, dst->src[0]) || ggml_is_empty(dst) ||
-        !ggml_is_contiguous(dst->src[0]) || dst->src[1]->nb[0] != sizeof(float) ||
-        ggml_nelements(dst->src[1]) > ggml_nelements(dst->src[0])) return false;
-    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
-        if (dst->src[1]->nb[axis] % sizeof(float) || dst->src[1]->nb[axis] / sizeof(float) > INT64_MAX) return false;
-        if (axis < 4 && (ggml_get_op_params_i32(dst, axis) < 0 || ggml_get_op_params_i32(dst, axis) % sizeof(float))) return false;
-    }
+    ggml_tensor target;
+    return ggml_allspark_prepare_patch(dst, target);
+}
+
+/**
+ * @brief Binds a checked patch and preserves its reads before copying the base.
+ *
+ * ACC permits exact in-place addition. SET always protects an aliased
+ * input since a row copy may reject even identical addresses.
+ *
+ * @param ctx Backend context owning the stream and temporary storage.
+ * @param dst Bound ACC or SET node.
+ * @param input Source patch with its original strides.
+ * @param target Writable patch within the destination.
+ * @param snapshot Holds the input until all patch operations are queued.
+ * @return True on success. A failed submission can leave work queued.
+ */
+static bool ggml_allspark_bind_patch(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
+        ggml_tensor & input, ggml_tensor & target, ggml_allspark_pool_alloc & snapshot) {
+    using namespace allspark::aclib;
+    if (!ggml_allspark_prepare_patch(dst, target)) return false;
+    const auto * base = dst->src[0];
     const auto * patch = dst->src[1];
+    const bool same_base = dst->data == base->data;
+    if (!ggml_allspark_tensor_storage(base, ctx.device, ggml_nbytes(base)) ||
+        !ggml_allspark_tensor_storage(dst, ctx.device, ggml_nbytes(dst)) ||
+        (ggml_get_op_params_i32(dst, 4) && !same_base)) return false;
+
+    input = *patch;
     if (!ggml_is_empty(patch)) {
-        const uint64_t row = uint64_t(patch->ne[0]) * sizeof(float);
-        uint64_t last = ggml_get_op_params_i32(dst, 3);
-        for (int axis = 1; axis < GGML_MAX_DIMS; ++axis) {
-            const uint64_t stride = ggml_get_op_params_i32(dst, axis - 1);
-            if (uint64_t(patch->ne[axis] - 1) > (UINT64_MAX - last) / (stride ? stride : 1)) return false;
-            last += uint64_t(patch->ne[axis] - 1) * stride;
-        }
-        if (last > ggml_nbytes(dst) || row > ggml_nbytes(dst) - last) return false;
-        std::vector<uint64_t> offsets;
-        try {
-            for (int64_t i3 = 0; i3 < patch->ne[3]; ++i3)
-                for (int64_t i2 = 0; i2 < patch->ne[2]; ++i2)
-                    for (int64_t i1 = 0; i1 < patch->ne[1]; ++i1)
-                        offsets.push_back(uint64_t(i1) * ggml_get_op_params_i32(dst, 0) +
-                                          uint64_t(i2) * ggml_get_op_params_i32(dst, 1) +
-                                          uint64_t(i3) * ggml_get_op_params_i32(dst, 2));
-            std::sort(offsets.begin(), offsets.end());
-        } catch (const std::bad_alloc &) { return false; }
-        for (size_t index = 1; index < offsets.size(); ++index)
-            if (offsets[index] - offsets[index - 1] < row) return false;
-        const auto * base = dst->src[0];
-        const auto * base_root = base->view_src ? base->view_src : base;
-        const auto * patch_root = patch->view_src ? patch->view_src : patch;
-        if (ggml_get_op_params_i32(dst, 4) && base_root == patch_root) {
-            const uint64_t target_offset = base->view_offs + uint64_t(ggml_get_op_params_i32(dst, 3));
-            const uint64_t patch_offset = patch->view_offs;
-            bool identical = target_offset == patch_offset;
-            for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
-                const size_t stride = axis == 0 ? sizeof(float) : size_t(ggml_get_op_params_i32(dst, axis - 1));
-                identical = identical && patch->nb[axis] == stride;
-            }
-            if (!identical) {
-                std::vector<uint64_t> patch_rows;
-                try {
-                    for (int64_t i3 = 0; i3 < patch->ne[3]; ++i3)
-                        for (int64_t i2 = 0; i2 < patch->ne[2]; ++i2)
-                            for (int64_t i1 = 0; i1 < patch->ne[1]; ++i1)
-                                patch_rows.push_back(patch_offset + uint64_t(i1) * patch->nb[1] +
-                                    uint64_t(i2) * patch->nb[2] + uint64_t(i3) * patch->nb[3]);
-                    std::sort(patch_rows.begin(), patch_rows.end());
-                } catch (const std::bad_alloc &) { return false; }
-                size_t target_index = 0, patch_index = 0;
-                while (target_index < offsets.size() && patch_index < patch_rows.size()) {
-                    const uint64_t target_start = target_offset + offsets[target_index];
-                    const uint64_t patch_start = patch_rows[patch_index];
-                    if (target_start < patch_start + row && patch_start < target_start + row) return false;
-                    if (target_start < patch_start) ++target_index;
-                    else ++patch_index;
-                }
-            }
-        }
+        if (!ggml_allspark_tensor_storage(patch, ctx.device, ggml_nbytes(patch))) return false;
+        target.data = static_cast<char *>(dst->data) + target.view_offs;
+        input.data = ggml_allspark_read_input(ctx, patch, same_base ? &target : dst, snapshot,
+                                             same_base && dst->op == GGML_OP_ACC);
+        if (!input.data) return false;
     }
+    if (same_base) return true;
+
+    ggml_allspark_pool_alloc base_copy(ctx);
+    ggml_tensor source = *base;
+    source.data = ggml_allspark_read_input(ctx, base, dst, base_copy);
+    if (!source.data) return false;
+    auto copy = std::make_unique<ggml_allspark_inflight_op>();
+    copy->inputs = {ggml_allspark_bind_ranked(&source, GGML_MAX_DIMS)};
+    copy->outputs = {ggml_allspark_bind_ranked(dst, GGML_MAX_DIMS)};
+    copy->op = std::make_unique<CopyOp>(copy->inputs, copy->outputs, CopyAttrs{}, ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(copy))) return false;
+    base_copy.allow_release();
     return true;
 }
 
 /**
- * @brief Enqueues the optional base copy and in-place subview addition.
+ * @brief Stages a strided patch when ACLIB would reject overlapping spans.
+ *
+ * The base copy in out-of-place ACC can overwrite the entire destination.
+ * In-place ACC only writes the target subview and permits exact aliases.
+ *
  * @param ctx Backend context owning the stream and pool.
- * @param dst A supported ACC node.
- * @return True if all operations were submitted.
+ * @param dst The bound ACC node.
+ * @return True if all operations were submitted. A failed submission can
+ * leave work queued and the snapshot deferred until synchronization.
  */
 bool ggml_allspark_acc(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     using namespace allspark::aclib;
-    const auto * base = dst->src[0];
-    const auto * patch = dst->src[1];
-    ggml_allspark_tensor_layout full, input, target;
-    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
-        full.append(base->ne[axis], base->nb[axis] / sizeof(float));
-        input.append(patch->ne[axis], patch->nb[axis] / sizeof(float));
-        target.append(patch->ne[axis], axis == 0 ? 1 : ggml_get_op_params_i32(dst, axis - 1) / sizeof(float));
-    }
-    if (!ggml_get_op_params_i32(dst, 4)) {
-        auto copy = std::make_unique<ggml_allspark_inflight_op>();
-        copy->inputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, base->data, full)};
-        copy->outputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, dst->data, full)};
-        copy->op = std::make_unique<CopyOp>(copy->inputs, copy->outputs, CopyAttrs{}, ctx.aclib);
-        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(copy))) return false;
-    }
-    if (ggml_is_empty(patch)) return true;
+    ggml_tensor input, target;
+    ggml_allspark_pool_alloc snapshot(ctx);
+    if (!ggml_allspark_bind_patch(ctx, dst, input, target, snapshot)) return false;
+    if (ggml_is_empty(&input)) return true;
     auto add = std::make_unique<ggml_allspark_inflight_op>();
-    auto self = ggml_allspark_bind_aclib_tensor(DataType::kFloat32,
-        static_cast<char *>(dst->data) + ggml_get_op_params_i32(dst, 3), target);
-    add->inputs = {self, ggml_allspark_bind_aclib_tensor(DataType::kFloat32, patch->data, input)};
+    auto self = ggml_allspark_bind_ranked(&target, GGML_MAX_DIMS);
+    add->inputs = {self, ggml_allspark_bind_ranked(&input, GGML_MAX_DIMS)};
     add->outputs = {self};
     add->op = std::make_unique<AddOp_>(add->inputs, add->outputs, AddAttrs{1.0}, ctx.aclib);
-    return ggml_allspark_submit_aclib(ctx, dst, std::move(add));
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(add))) return false;
+    snapshot.allow_release();
+    return true;
 }
 
 /**
@@ -938,27 +920,44 @@ bool ggml_allspark_supports_soft_max(const ggml_tensor * dst) {
 }
 
 /**
- * @brief Enqueues F32 softmax with optional mask and in-place output.
+ * @brief Preserves overlapping inputs before submitting F32 softmax.
+ *
+ * Only the logits can use the in-place interface. A mask may be read
+ * repeatedly across heads, even when it starts at the output address.
+ *
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported softmax node.
  * @return True if the operation was submitted.
  */
 bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_soft_max(dst)) return false;
+    const auto * src = dst->src[0];
+    const auto * mask = dst->src[1];
+    const ggml_tensor * tensors[] = {src, mask, dst};
+    for (const auto * tensor : tensors) {
+        size_t span;
+        if (tensor && (!ggml_allspark_storage_layout(tensor, false, span) ||
+                       !ggml_allspark_tensor_storage(tensor, ctx.device, span))) return false;
+    }
+    ggml_allspark_pool_alloc logits_copy(ctx), mask_copy(ctx);
+    void * logits = ggml_allspark_read_input(ctx, src, dst, logits_copy, true);
+    if (!logits) return false;
     ggml_allspark_tensor_layout layout;
     for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) layout.append(dst->ne[axis], dst->nb[axis] / sizeof(float));
     auto pending = std::make_unique<ggml_allspark_inflight_op>();
-    pending->inputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, dst->src[0]->data, layout)};
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, logits, layout)};
     pending->outputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, dst->data, layout)};
-    const auto * mask = dst->src[1];
     if (mask) {
+        void * mask_data = ggml_allspark_read_input(ctx, mask, dst, mask_copy);
+        if (!mask_data) return false;
         ggml_allspark_tensor_layout mask_layout;
         const size_t unit = ggml_type_size(mask->type);
         for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) mask_layout.append(mask->ne[axis], mask->nb[axis] / unit);
-        pending->inputs.push_back(ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(mask->type), mask->data, mask_layout));
+        pending->inputs.push_back(ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(mask->type), mask_data, mask_layout));
     }
     const float scale = ggml_get_op_params_f32(dst, 0);
     const float max_bias = ggml_get_op_params_f32(dst, 1);
-    const bool inplace = dst->view_src || dst->data == dst->src[0]->data;
+    const bool inplace = ggml_allspark_exact_alias(dst, src);
     if (inplace && !mask && scale == 1.0f && max_bias == 0.0f) {
         pending->op = std::make_unique<allspark::aclib::SoftMaxInplaceOp>(pending->inputs, pending->outputs,
             allspark::aclib::SoftMaxInplaceAttrs{}, ctx.aclib);
@@ -969,7 +968,10 @@ bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * d
         pending->op = std::make_unique<allspark::aclib::SoftMaxExtOp>(pending->inputs, pending->outputs,
             allspark::aclib::SoftMaxExtAttrs{scale, max_bias}, ctx.aclib);
     }
-    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    logits_copy.allow_release();
+    mask_copy.allow_release();
+    return true;
 }
 
 
@@ -2782,6 +2784,78 @@ static char * ggml_allspark_copy_run(const ggml_tensor * t, int64_t index, int64
 }
 
 /**
+ * @brief Copies contiguous runs between a binary view and dense storage.
+ *
+ * @param ctx Backend context owning the execution stream.
+ * @param tensor Original strided operand.
+ * @param dense Packed storage in ggml logical order.
+ * @param scatter Write the view when true, otherwise gather its elements.
+ * @return True after every run has been queued.
+ */
+static bool ggml_allspark_binary_copy(ggml_backend_allspark_context & ctx, const ggml_tensor * tensor,
+        void * dense, bool scatter) {
+    const size_t bytes = ggml_type_size(tensor->type);
+    const int64_t count = ggml_nelements(tensor);
+    for (int64_t i = 0; i < count;) {
+        int64_t run;
+        char * view = ggml_allspark_copy_run(tensor, i, run);
+        char * packed = static_cast<char *>(dense) + i * bytes;
+        if (!ggml_allspark_check(ctx.memcpy_async(scatter ? view : packed, scatter ? packed : view,
+                                                 run * bytes, rtMemcpyDeviceToDevice, ctx.stream),
+                                 scatter ? "binary scatter" : "binary gather", ctx.device)) {
+            return false;
+        }
+        i += run;
+    }
+    return true;
+}
+
+/**
+ * @brief Runs a binary operation without exposing interleaved views to ACLIB.
+ *
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Original tensor whose gaps must remain unchanged.
+ * @param plan Validated byte spans and ACLIB layouts.
+ * @param submit Operation to submit with redirected device addresses.
+ * @return True on successful submission. Failed copies may leave work
+ * queued and borrowed blocks deferred until synchronization.
+ */
+bool ggml_allspark_binary_packed(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
+        const ggml_allspark_binary_plan & plan, decltype(&ggml_allspark_add) submit) {
+    ggml_allspark_pool_alloc left(ctx), right(ctx), output(ctx);
+    ggml_allspark_pool_alloc * inputs[] = { &left, &right };
+    ggml_tensor sources[] = { *dst->src[0], *dst->src[1] };
+    ggml_tensor result = *dst;
+    for (size_t i = 0; i < 2; ++i) {
+        if (!plan.pack[i]) {
+            continue;
+        }
+        auto & temp = *inputs[i];
+        if (!temp.alloc(ggml_nelements(&sources[i]) * plan.element_sizes[i], GGML_ALLSPARK_ALIGNMENT)) {
+            return false;
+        }
+        temp.defer_release();
+        if (!ggml_allspark_binary_copy(ctx, &sources[i], temp.data(), false)) {
+            return false;
+        }
+        sources[i].data = temp.data();
+        result.src[i] = &sources[i];
+    }
+    if (!output.alloc(ggml_nelements(dst) * plan.element_sizes[2], GGML_ALLSPARK_ALIGNMENT)) {
+        return false;
+    }
+    result.data = output.data();
+    output.defer_release();
+    if (!submit(ctx, &result, plan) || !ggml_allspark_binary_copy(ctx, dst, output.data(), true)) {
+        return false;
+    }
+    left.allow_release();
+    right.allow_release();
+    output.allow_release();
+    return true;
+}
+
+/**
  * @brief Restores each Q4_1 block minimum while writing the two halves in ggml order.
  *
  * @param ctx Stream and temporary pool owner.
@@ -3860,98 +3934,42 @@ bool ggml_allspark_ssm_conv(ggml_backend_allspark_context & ctx, ggml_tensor * d
  * @return True when the requested rows are valid and nonoverlapping.
  */
 bool ggml_allspark_supports_set(const ggml_tensor * dst) {
-    if (!dst || !dst->src[0] || !dst->src[1] ||
-        (ggml_get_op_params_i32(dst, 4) != 0 && ggml_get_op_params_i32(dst, 4) != 1) || dst->type != dst->src[0]->type ||
-        dst->type != dst->src[1]->type || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_I32) ||
-        !ggml_are_same_shape(dst, dst->src[0]) || !ggml_is_contiguous(dst->src[0]) ||
-        ggml_is_empty(dst->src[0]) ||
-        dst->src[1]->nb[0] != sizeof(int32_t) || ggml_nelements(dst->src[0]) < ggml_nelements(dst->src[1])) return false;
-    const auto * src = dst->src[1];
-    int32_t strides[3];
-    for (int axis = 0; axis < 3; ++axis) {
-        strides[axis] = ggml_get_op_params_i32(dst, axis);
-        if (strides[axis] < 0 || strides[axis] % int(sizeof(int32_t)) ||
-            src->nb[axis + 1] % sizeof(int32_t) || src->nb[axis + 1] / sizeof(int32_t) > INT64_MAX) return false;
-    }
-    const int32_t offset = ggml_get_op_params_i32(dst, 3);
-    if (offset < 0 || offset >= (1 << 30) || offset % int(sizeof(int32_t))) return false;
-    if (ggml_is_empty(src)) return uint64_t(offset) <= ggml_nbytes(dst->src[0]);
-    const uint64_t row_bytes = uint64_t(src->ne[0]) * sizeof(int32_t);
-    const uint64_t capacity = ggml_nbytes(dst->src[0]);
-    uint64_t last = uint64_t(offset);
-    for (int axis = 0; axis < 3; ++axis) {
-        const uint64_t count = uint64_t(src->ne[axis + 1] - 1);
-        if (strides[axis] && count > (UINT64_MAX - last) / uint64_t(strides[axis])) return false;
-        last += count * uint64_t(strides[axis]);
-    }
-    if (last > capacity || row_bytes > capacity - last) return false;
-    std::vector<uint64_t> rows;
-    try {
-        for (int64_t i3 = 0; i3 < src->ne[3]; ++i3)
-            for (int64_t i2 = 0; i2 < src->ne[2]; ++i2)
-                for (int64_t i1 = 0; i1 < src->ne[1]; ++i1)
-                    rows.push_back(uint64_t(i1) * strides[0] + uint64_t(i2) * strides[1] + uint64_t(i3) * strides[2]);
-        std::sort(rows.begin(), rows.end());
-    } catch (const std::bad_alloc &) {
-        return false;
-    }
-    for (size_t index = 1; index < rows.size(); ++index) if (rows[index] - rows[index - 1] < row_bytes) return false;
-    return true;
+    ggml_tensor target;
+    return ggml_allspark_prepare_patch(dst, target);
 }
 
 /**
- * @brief Enqueues SET using a staged input and row copies.
+ * @brief Snapshots the SET patch before any overlapping destination write.
+ *
+ * Non-in-place SET copies the full base first. The snapshot retains the
+ * original byte strides so independent patches need no extra allocation.
+ *
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The supported SET node.
  * @return True if all copies were submitted, false otherwise.
  */
 bool ggml_allspark_set(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
-    if (!ggml_allspark_supports_set(dst)) return false;
-    const auto * src = dst->src[1];
+    ggml_tensor input, target;
+    ggml_allspark_pool_alloc snapshot(ctx);
+    if (!ggml_allspark_bind_patch(ctx, dst, input, target, snapshot)) return false;
+    if (ggml_is_empty(&input)) return true;
     const auto dtype = ggml_allspark_dtype(dst->type);
-    if (ggml_get_op_params_i32(dst, 4) == 0) {
-        ggml_allspark_tensor_layout layout;
-        layout.append(ggml_nelements(dst), 1);
-        auto copy = std::make_unique<ggml_allspark_inflight_op>();
-        copy->inputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->src[0]->data, layout)};
-        copy->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data, layout)};
-        copy->op = std::make_unique<allspark::aclib::CopyOp>(copy->inputs, copy->outputs, allspark::aclib::CopyAttrs{}, ctx.aclib);
-        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(copy))) return false;
-    }
-    if (ggml_is_empty(src)) return true;
-    const size_t row_bytes = size_t(src->ne[0]) * sizeof(int32_t);
-    ggml_allspark_pool_alloc temporary(ctx);
-    if (!temporary.alloc(size_t(ggml_nelements(src)) * sizeof(int32_t), GGML_ALLSPARK_ALIGNMENT)) return false;
-    ggml_allspark_tensor_layout input, packed;
-    int64_t stride = ggml_nelements(src);
-    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
-        stride /= src->ne[axis];
-        input.append(src->ne[axis], src->nb[axis] / sizeof(int32_t));
-        packed.append(src->ne[axis], stride);
-    }
-    auto gather = std::make_unique<ggml_allspark_inflight_op>();
-    gather->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, input)};
-    gather->outputs = {ggml_allspark_bind_aclib_tensor(dtype, temporary.data(), packed)};
-    gather->op = std::make_unique<allspark::aclib::CopyOp>(gather->inputs, gather->outputs, allspark::aclib::CopyAttrs{}, ctx.aclib);
-    temporary.defer_release();
-    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(gather))) return false;
     ggml_allspark_tensor_layout row;
-    row.append(src->ne[0], 1);
-    size_t index = 0;
-    for (int64_t i3 = 0; i3 < src->ne[3]; ++i3) {
-        for (int64_t i2 = 0; i2 < src->ne[2]; ++i2) {
-            for (int64_t i1 = 0; i1 < src->ne[1]; ++i1, ++index) {
-                const size_t offset = size_t(ggml_get_op_params_i32(dst, 3)) + size_t(i1) * ggml_get_op_params_i32(dst, 0) +
-                    size_t(i2) * ggml_get_op_params_i32(dst, 1) + size_t(i3) * ggml_get_op_params_i32(dst, 2);
+    row.append(input.ne[0], 1);
+    for (int64_t i3 = 0; i3 < input.ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < input.ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < input.ne[1]; ++i1) {
+                const size_t src_offset = i1 * input.nb[1] + i2 * input.nb[2] + i3 * input.nb[3];
+                const size_t offset = i1 * target.nb[1] + i2 * target.nb[2] + i3 * target.nb[3];
                 auto copy = std::make_unique<ggml_allspark_inflight_op>();
-                copy->inputs = {ggml_allspark_bind_aclib_tensor(dtype, static_cast<char *>(temporary.data()) + index * row_bytes, row)};
-                copy->outputs = {ggml_allspark_bind_aclib_tensor(dtype, static_cast<char *>(dst->data) + offset, row)};
+                copy->inputs = {ggml_allspark_bind_aclib_tensor(dtype, static_cast<char *>(input.data) + src_offset, row)};
+                copy->outputs = {ggml_allspark_bind_aclib_tensor(dtype, static_cast<char *>(target.data) + offset, row)};
                 copy->op = std::make_unique<allspark::aclib::CopyOp>(copy->inputs, copy->outputs, allspark::aclib::CopyAttrs{}, ctx.aclib);
                 if (!ggml_allspark_submit_aclib(ctx, dst, std::move(copy))) return false;
             }
         }
     }
-    temporary.allow_release();
+    snapshot.allow_release();
     return true;
 }
 

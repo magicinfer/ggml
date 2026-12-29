@@ -93,14 +93,19 @@ bool ggml_allspark_supports_gelu_quick(const ggml_tensor * dst);
 bool ggml_allspark_gelu_quick(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks ACC metadata for F32 accumulation into a subview.
+ * @brief Checks F32 accumulation into a strided subview.
+ *
+ * Target rows must be disjoint. Overlapping patches are read from
+ * their original contents before target updates.
+ *
  * @param dst The accumulation node and its two inputs.
  * @return True when the ACLIB descriptors are representable.
  */
 bool ggml_allspark_supports_acc(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues the optional base copy and in-place subview addition.
+ * @brief Enqueues ACC with a stream-ordered patch snapshot if needed.
+ *
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported ACC node.
  * @return True if all operations were submitted.
@@ -192,7 +197,8 @@ bool ggml_allspark_cumsum(ggml_backend_allspark_context & ctx, ggml_tensor * dst
 bool ggml_allspark_supports_soft_max(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues F32 softmax with optional mask and in-place output.
+ * @brief Enqueues F32 softmax, protecting aliased logits and masks.
+ *
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported softmax node.
  * @return True if the operation was submitted.
@@ -557,7 +563,8 @@ bool ggml_allspark_ssm_conv(ggml_backend_allspark_context & ctx, ggml_tensor * d
 bool ggml_allspark_supports_set(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues SET using a staged input and row copies.
+ * @brief Enqueues SET using row copies and a snapshot for aliased input.
+ *
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The supported SET node.
  * @return True if all copies were submitted, false otherwise.
@@ -1010,9 +1017,21 @@ bool ggml_allspark_exp(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 bool ggml_allspark_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Gathers irregular binary inputs and scatters a separate result.
+ *
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The original destination and source views.
+ * @param plan Operand layouts with dense strides for packed tensors.
+ * @param submit The binary operation to enqueue on the prepared storage.
+ * @return True when all copies and the operation were submitted.
+ */
+bool ggml_allspark_binary_packed(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
+        const ggml_allspark_binary_plan & plan, decltype(&ggml_allspark_add) submit);
+
+/**
  * @brief Prepares the operand layouts and submits a binary element-wise node.
  *
- * Validate ADD storage before redirecting any writes. Overlaps that cannot
+ * Validate device storage before redirecting writes. Overlaps that cannot
  * use an in-place operator use a stream-ordered temporary output. Copying
  * the full span in both directions preserves gaps in strided outputs.
  *
@@ -1031,8 +1050,7 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
         return false;
     }
     const std::array<const ggml_tensor *, 3> tensors = { dst->src[0], dst->src[1], dst };
-    const bool check_storage = dst->op == GGML_OP_ADD;
-    for (size_t i = 0; check_storage && i < tensors.size(); ++i) {
+    for (size_t i = 0; i < tensors.size(); ++i) {
         if (!ggml_allspark_tensor_storage(tensors[i], ctx.device, plan.span_bytes[i]) ||
             (uintptr_t) tensors[i]->data % plan.element_sizes[i]) {
             GGML_LOG_ERROR("AllSpark: invalid storage for %s operand of %s on device %d\n",
@@ -1040,27 +1058,16 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
             return false;
         }
     }
+    if (plan.pack[2]) {
+        return ggml_allspark_binary_packed(ctx, dst, plan, binary_op);
+    }
     const bool overlaps_src1 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2],
                                                            dst->src[1]->data, plan.span_bytes[1]);
-    const bool add_inplace = dst->op == GGML_OP_ADD && !overlaps_src1 &&
-        dst->data == dst->src[0]->data && ggml_are_same_layout(dst, dst->src[0]);
-    const bool sub_inplace = dst->op == GGML_OP_SUB && dst->data == dst->src[0]->data &&
-        ggml_are_same_stride(dst, dst->src[0]) &&
-        (!overlaps_src1 ||
-         (dst->data == dst->src[1]->data && ggml_are_same_shape(dst, dst->src[1]) &&
-          ggml_are_same_stride(dst, dst->src[1])));
-    const bool mul_inplace = dst->op == GGML_OP_MUL && dst->data == dst->src[0]->data &&
-        ggml_are_same_stride(dst, dst->src[0]) &&
-        (!overlaps_src1 ||
-         (dst->data == dst->src[1]->data && ggml_are_same_shape(dst, dst->src[1]) &&
-          ggml_are_same_stride(dst, dst->src[1]) && dst->type == dst->src[1]->type));
-    const bool div_inplace = dst->op == GGML_OP_DIV && dst->data == dst->src[0]->data &&
-        ggml_are_same_stride(dst, dst->src[0]) &&
-        (!overlaps_src1 ||
-         (dst->data == dst->src[1]->data && ggml_are_same_shape(dst, dst->src[1]) &&
-          ggml_are_same_stride(dst, dst->src[1]) && dst->type == dst->src[1]->type));
-    if (!add_inplace && !sub_inplace && !mul_inplace && !div_inplace &&
-        (overlaps_src1 || ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[0]->data, plan.span_bytes[0]))) {
+    const bool same_src1 = dst->data == dst->src[1]->data && ggml_are_same_layout(dst, dst->src[1]);
+    const bool inplace = dst->data == dst->src[0]->data && ggml_are_same_layout(dst, dst->src[0]) &&
+        (!overlaps_src1 || (dst->op != GGML_OP_ADD && same_src1));
+    if (!inplace && (overlaps_src1 ||
+        ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[0]->data, plan.span_bytes[0]))) {
         ggml_allspark_pool_alloc temporary(ctx);
         if (!temporary.alloc(plan.span_bytes[2], GGML_ALLSPARK_ALIGNMENT)) {
             return false;

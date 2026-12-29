@@ -1,3 +1,4 @@
+#include "test-allspark-binary.h"
 #include "test-allspark-elementwise.h"
 
 #include <array>
@@ -101,7 +102,9 @@ static bool test_nmse() {
 
 int main() {
     test_backends backends;
-    if (!backends.device || !backends.cpu || !test_invalid_div(backends.device.get())) {
+    if (!backends.device || !backends.cpu || !test_invalid_div(backends.device.get()) ||
+        !check_binary_types(ggml_backend_get_device(backends.device.get()), ggml_div, ggml_div_inplace) ||
+        !check_binary_views(backends.device.get(), backends.cpu.get(), ggml_div_inplace)) {
         return 1;
     }
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {

@@ -123,17 +123,19 @@ static bool check_blocks(ggml_backend_t device, ggml_backend_t cpu, ggml_type ty
  * @brief Checks changed row boundaries, padding and overlapping snapshots.
  *
  * @param device AllSpark backend.
- * @param offset Destination offset in floats, zero for an identical view.
- * @param padded Use a separate destination with gaps between rows.
+ * @param offset Signed destination displacement in floats.
+ * @param padded Use a destination with gaps between rows.
+ * @param separate Use independent destination storage.
  * @return True if the entire backing tensor matches the expected snapshot.
  */
-static bool check_view(ggml_backend_t device, int offset, bool padded) {
+static bool check_view(ggml_backend_t device, int offset, bool padded, bool separate = false) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * data = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 32);
-    auto * target = padded ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 32) : data;
-    auto * src = ggml_view_2d(ctx.get(), data, 8, 3, 8 * sizeof(float), 0);
-    auto * dst = padded ? ggml_view_2d(ctx.get(), target, 6, 4, 8 * sizeof(float), sizeof(float))
-                        : ggml_view_2d(ctx.get(), target, 8, 3, 8 * sizeof(float), offset * sizeof(float));
+    auto * target = separate ? ggml_dup_tensor(ctx.get(), data) : data;
+    const int src_offset = std::max(-offset, 0);
+    const int dst_offset = std::max(offset, 0);
+    auto * src = ggml_view_2d(ctx.get(), data, 8, 3, 8 * sizeof(float), src_offset * sizeof(float));
+    auto * dst = ggml_view_2d(ctx.get(), target, padded ? 6 : 8, padded ? 4 : 3, 8 * sizeof(float), dst_offset * sizeof(float));
     auto * result = ggml_cpy(ctx.get(), src, dst);
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, result);
@@ -148,12 +150,12 @@ static bool check_view(ggml_backend_t device, int offset, bool padded) {
     input[1] = 0x80000000u;
     auto expected = input;
     ggml_backend_tensor_set(data, input.data(), 0, ggml_nbytes(data));
-    if (padded) {
+    if (separate) {
         std::fill(expected.begin(), expected.end(), 0x55555555u);
         ggml_backend_tensor_set(target, expected.data(), 0, ggml_nbytes(target));
     }
     for (int i = 0; i < 24; ++i) {
-        expected[padded ? 1 + i / 6 * 8 + i % 6 : offset + i] = input[i];
+        expected[dst_offset + (padded ? i / 6 * 8 + i % 6 : i)] = input[src_offset + i];
     }
     if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) {
         return false;
@@ -165,9 +167,10 @@ static bool check_view(ggml_backend_t device, int offset, bool padded) {
 /**
  * @brief Checks conversion at mismatched row boundaries and untouched padding.
  * @param device AllSpark backend.
+ * @param alias Bind the F16 destination inside the F32 input.
  * @return True if the full destination, including its gaps, matches.
  */
-static bool check_strided_cast(ggml_backend_t device) {
+static bool check_strided_cast(ggml_backend_t device, bool alias) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * data = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 5, 4);
     auto * target = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 4, 6);
@@ -176,8 +179,14 @@ static bool check_strided_cast(ggml_backend_t device) {
     auto * result = ggml_cpy(ctx.get(), src, dst);
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, result);
-    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
-    if (!buffer || !ggml_backend_supports_op(device, result)) {
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_buffer(device, 2 * ggml_nbytes(data)));
+    if (!buffer) return false;
+    auto * ptr = static_cast<char *>(ggml_backend_buffer_get_base(buffer.get()));
+    const size_t offset = alias ? 4 * sizeof(float) : ggml_nbytes(data);
+    if (ggml_backend_tensor_alloc(buffer.get(), data, ptr) != GGML_STATUS_SUCCESS ||
+        ggml_backend_tensor_alloc(buffer.get(), target, ptr + offset) != GGML_STATUS_SUCCESS ||
+        ggml_backend_view_init(src) != GGML_STATUS_SUCCESS || ggml_backend_view_init(dst) != GGML_STATUS_SUCCESS ||
+        ggml_backend_view_init(result) != GGML_STATUS_SUCCESS || !ggml_backend_supports_op(device, result)) {
         return false;
     }
     std::vector<float> values(20);
@@ -186,7 +195,11 @@ static bool check_strided_cast(ggml_backend_t device) {
         values[i] = float(i) / 7;
     }
     ggml_backend_tensor_set(data, values.data(), 0, ggml_nbytes(data));
-    ggml_backend_tensor_set(target, expected.data(), 0, ggml_nbytes(target));
+    if (alias) {
+        std::memcpy(expected.data(), values.data() + 4, ggml_nbytes(target));
+    } else {
+        ggml_backend_tensor_set(target, expected.data(), 0, ggml_nbytes(target));
+    }
     for (int i = 0; i < 12; ++i) {
         expected[1 + i / 2 * 4 + i % 2] = ggml_fp32_to_fp16(values[1 + i / 3 * 5 + i % 3]);
     }
@@ -261,7 +274,9 @@ int main() {
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     if (!device || !cpu || !check_empty_state(device.get(), cpu.get()) ||
         !check_support(device.get()) || !check_view(device.get(), 0, false) ||
-        !check_view(device.get(), 3, false) || !check_view(device.get(), 0, true) || !check_strided_cast(device.get())) {
+        !check_view(device.get(), 3, false) || !check_view(device.get(), -3, false) ||
+        !check_view(device.get(), 0, true) || !check_view(device.get(), 1, true, true) ||
+        !check_strided_cast(device.get(), false) || !check_strided_cast(device.get(), true)) {
         std::fprintf(stderr, "CPY support, overlap or padding check failed\n");
         return 1;
     }

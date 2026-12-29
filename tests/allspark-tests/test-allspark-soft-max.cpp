@@ -55,10 +55,58 @@ static bool check_case(ggml_backend_t device, ggml_backend_t cpu, bool inplace, 
     return std::isfinite(nmse) && nmse <= 1e-6;
 }
 
+/**
+ * @brief Checks that an output row cannot overwrite a later mask row.
+ *
+ * @param device AllSpark backend.
+ * @param same Use the logits themselves as the mask.
+ * @param shifted Bind a separate result one row after the logits.
+ * @return True if all rows match softmax of the original values.
+ */
+static bool check_mask_overlap(ggml_backend_t device, bool same, bool shifted = false) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    if (!ctx) return false;
+    auto * base = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 64, 8);
+    auto * logits = ggml_view_2d(ctx.get(), base, 64, 7, base->nb[1], shifted ? 0 : base->nb[1]);
+    auto * mask = same ? logits : ggml_view_2d(ctx.get(), base, 64, 7, base->nb[1], 0);
+    auto * out = shifted ? ggml_soft_max_ext(ctx.get(), logits, mask, 0.5f, 0.0f)
+                         : ggml_soft_max_ext_inplace(ctx.get(), logits, mask, 0.5f, 0.0f);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
+    if (!buffer) return false;
+    auto * address = static_cast<char *>(base->data) + base->nb[1];
+    if (shifted) out->data = address;
+    if (!ggml_backend_supports_op(device, out) || out->data != address) return false;
+    std::vector<float> input(512), actual(512);
+    for (size_t i = 0; i < input.size(); ++i) input[i] = std::sin(float(i) / 7);
+    ggml_backend_tensor_set(base, input.data(), 0, ggml_nbytes(base));
+    if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_tensor_get(base, actual.data(), 0, ggml_nbytes(base));
+    for (int col = 0; col < 64; ++col) {
+        if (actual[col] != input[col]) return false;
+    }
+    for (int row = 1; row < 8; ++row) {
+        float values[64], sum = 0.0f;
+        for (int col = 0; col < 64; ++col) {
+            const int i = (shifted ? row - 1 : row) * 64 + col;
+            values[col] = std::exp(0.5f * input[i] + input[same ? i : (row - 1) * 64 + col]);
+            sum += values[col];
+        }
+        for (int col = 0; col < 64; ++col) {
+            const float value = actual[row * 64 + col];
+            if (!std::isfinite(value) || std::fabs(value - values[col] / sum) > 1e-5f) return false;
+        }
+    }
+    return true;
+}
+
 int main() {
     ggml_backend_ptr device(ggml_backend_init_by_name("allspark:0", nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     if (!device || !cpu) return 1;
+    if (!check_mask_overlap(device.get(), false) || !check_mask_overlap(device.get(), true) ||
+        !check_mask_overlap(device.get(), true, true)) return 1;
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 8, 3);
     auto * output = ggml_soft_max(ctx.get(), input);
