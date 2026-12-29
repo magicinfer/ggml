@@ -143,6 +143,7 @@ EOF
   if [[ -n "$sim_home" ]]; then
     cat >> "$dest" <<EOF
 export ALLSPARK_SIM_HOME=$(printf '%q' "$sim_home")
+export SET_CCA_KERNELBUFFER_SIZE="\${SET_CCA_KERNELBUFFER_SIZE:-268435456}"
 case "\${ALLSPARK_SIM_HOME##*/}" in
   sim_v20) export SIM_V20_HOME="\$ALLSPARK_SIM_HOME" ;;
   sim_v21_2) export SIM_V212_HOME="\$ALLSPARK_SIM_HOME" ;;
