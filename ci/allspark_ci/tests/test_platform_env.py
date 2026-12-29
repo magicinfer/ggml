@@ -2,12 +2,20 @@
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / "script"
+sys.path.insert(0, str(SCRIPT))
+import asic
+import runner
 
 
-PLATFORM = Path(__file__).resolve().parents[1] / "script/allspark_platform.source"
+PLATFORM = SCRIPT / "allspark_platform.source"
 BUFFER = "SET_CCA_KERNELBUFFER_SIZE"
 
 
@@ -31,8 +39,20 @@ class PlatformEnvironmentTest(unittest.TestCase):
                             "bash", "-ec", 'source ./allspark_env.source; env',
                         ], cwd=directory, env=env, text=True)
                         exported = dict(line.split("=", 1) for line in actual.splitlines())
-                        expected = (value or "268435456") if platform == "x86_sim" else value
-                        self.assertEqual(exported.get(BUFFER), expected)
+                        self.assertEqual(exported.get(BUFFER), value or "268435456")
+
+    def test_runtime_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for value in (None, "", "536870912"):
+                overrides = {} if value is None else {BUFFER: value}
+                with self.subTest(value=value), patch.dict(os.environ, overrides, clear=True):
+                    for target in ("sim", "infer"):
+                        args = SimpleNamespace(target=target, idk=root)
+                        env, _ = runner.runtime_environment(args, root)
+                        self.assertEqual(env.get(BUFFER), value or "268435456", target)
+                    env, _ = asic.board_env({"runtime_lib_dir": root}, root)
+                    self.assertEqual(env.get(BUFFER), value or "268435456", "asic")
 
 
 if __name__ == "__main__":

@@ -500,7 +500,8 @@ class DeploymentCheckTest(unittest.TestCase):
         work = self.root / "work"
         work.mkdir()
         archive = self.root / "payload.tgz"
-        entry = b"from pathlib import Path\nPath('location').write_text(str(Path(__file__).parent.parent))\n"
+        entry = b"import os\nassert os.environ['SET_CCA_KERNELBUFFER_SIZE'] == '536870912'\n"
+        entry += b"from pathlib import Path\nPath('location').write_text(str(Path(__file__).parent.parent))\n"
         with tarfile.open(archive, "w:gz") as payload:
             info = tarfile.TarInfo("control/asic.py")
             info.size = len(entry)
@@ -508,7 +509,7 @@ class DeploymentCheckTest(unittest.TestCase):
         prepared = self.root / "prepared.json"
         runner.write_json(prepared, {"payload_sha256": runner.digest(archive)})
         subprocess.run([sys.executable, "-B", "-c", asic.BOARD_BOOTSTRAP, self.root, runner.digest(prepared),
-                        "{}", "p1a"], cwd=self.root, check=True)
+                        "{}", "p1a", "536870912"], cwd=self.root, check=True)
         self.assertEqual(Path((self.root / "location").read_text()).parent, work)
         self.assertFalse(list(work.iterdir()))
 
