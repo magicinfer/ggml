@@ -5,8 +5,8 @@
 | 目标 | 构建依赖 | 测试依赖 |
 | --- | --- | --- |
 | SIM | GX815P ACLib、SIM Runtime、SIM v21.2 | 交接包提供 ACLib、SIM Runtime 和 SIM v21.2 |
-| 推理卡 | GX815P ACLib、Mirage PCIe SDK | 交接包提供 ACLib。Host IDK 提供 Runtime、inference API 和 PCIe 用户态库 |
-| ASIC | AArch64 ADK 工具链、ADK Runtime SDK、GX815P AArch64 ACLib | 交接包提供 ACLib。A-core 提供板载 Runtime、inference API 和 NXMAP |
+| Infer | GX815P ACLib, x86 PCIe SDK | Host PCIe library, Host IDK Runtime with payload fallback |
+| ASIC | AArch64 ADK toolchain, ADK Runtime SDK, GX815P AArch64 ACLib | Board NXMAP, board Runtime with payload fallback |
 
 ## Jenkins
 
@@ -57,7 +57,9 @@ bash ci/allspark_ci/run_infer.sh test --run-dir "$RUN_DIR"
 
 Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标、必跑命令、单项超时和归档哈希。在 `worktree` 模式下，提交 SHA 表示构建时的基础 `HEAD`，归档哈希标识实际构建产物。请在构建期间保持工作区内容稳定。Test 核对提交、run ID、目标和测试清单。SIM 随后直接解包执行，Infer 在解包前还会复算 `payload.tgz` 的 SHA-256。通过 `ALLSPARK_CASE_TIMEOUT` 在 Build 时指定单项超时，默认为 600 秒。
 
-推理卡 Build 使用 Mirage SDK 和 ACLib。默认仅记录两份归档的实收 SHA-256，采用发布方提供的 Runtime 和 ACLib 组合直接构建。需要固定制品时，可显式设置 `GX815P_INFER_RUNTIME_SHA256` 和 `ALLSPARK_ACLIB_SHA256`。上卡 Test 用 `ldd -r` 检查 Host IDK 的库与符号。PCIe 库版本由动态链接器根据依赖选择，报告记录实际加载库的 SHA-256。
+Infer builds use the SHA-256 pinned x86 PCIe Runtime release_v1.0.8. Test checks the Host IDK first with `ldd -r`. If the Runtime or inference API is missing or fails the binding checks, Test prepends `runtime/lib` from the payload and checks every binary again. The PCIe library must still resolve from the Host IDK. Set `GX815P_INFER_RUNTIME_SHA256` when overriding the Runtime URL and `ALLSPARK_ACLIB_SHA256` to pin ACLib.
+
+Both hardware targets select the Runtime before starting the first test. See `runtime_source` (system or payload) and `runtime_fallback_reason` in `final-result.json`. A failed second probe blocks the run. Test failures never trigger a Runtime change.
 
 ## 推理卡 Device Runtime 配置
 
@@ -73,13 +75,23 @@ Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标
 # 只检查 Host 工具、设备、IDK、镜像和密码文件，不登录板端
 bash ci/allspark_ci/run_infer.sh check-host --run-dir "$PWD/out/infer-host-check"
 
-# 获取物理卡锁后通过 SSH 只读检查当前生效的 profile
+# 获取物理卡锁后只读检查进程、SSH 和适用的 Kernel Buffer 配置
 bash ci/allspark_ci/run_infer.sh doctor
+
+# Jenkins infer-b 使用 C2C 板端地址
+ALLSPARK_INFER_DEVICE_HOST=192.168.21.10 bash ci/allspark_ci/run_infer.sh doctor
 ```
 
-### Kernel Buffer 策略
+### 进程检查与 Kernel Buffer 策略
 
-正式 Test 持卡锁校验交接包并检查 chip 0 没有运行中的 `npu_worker`，随后通过 SSH 在板端执行 `infer_device_runtime.py`，读取 `/etc/config/art/async_copy_buffer_config.json`。同机 Build/Test 在下载和编译前先做 Host 检查。若 Build 成功后 Test 失败，可在相同提交和 Host 环境下使用日志中的重试命令复用原交接包。
+同机 Build/Test 在下载和编译前先做 Host 检查。若 Build 成功后 Test 失败，可在相同提交和 Host 环境下使用日志中的重试命令复用原交接包。
+
+正式 Test 持卡锁校验交接包。Test 和 `doctor` 都在持锁后按 Host 驱动检查卡是否空闲。
+
+- 旧版使用 `npu-smi info -t process`，仅在命令成功且明确报告没有 `npu_worker` 时继续。
+- IDK 1.3.0 的 Host NSMI 2.0 不支持该进程查询。存在 `/sys/module/nnp_host/refcnt` 时，要求该单卡 Host 的驱动引用数为 0，并用 `npu-smi info -t boot-id` 核对 SSH 板端的启动 ID。板端 Python 读取 `/proc/<pid>/comm`。发现 `npu_worker` 或 `infer_service`、无法读取进程表或启动 ID 不符时停止。Test 容器额外映射对应的 `/dev/npu<N>` 和 `/dev/nxmap`。
+
+随后通过 SSH 在板端读取 `/etc/config/art/async_copy_buffer_config.json`。使用 Host 驱动且板端 `/etc/manifest/build_info.json` 确认为 IDK 1.3.0 或以上发布版时，若文件不存在，报告 `kernel_buffer=not_applicable`，不创建文件，也不报告已验证 256 MiB。旧版缺失文件仍报错。配置存在时执行以下策略。
 
 - `ALLSPARK_INFER_KERNEL_BUFFER_MODE=apply` 为正式 Test 的默认策略。按 PyTorch Infer 的要求将所有 profile 的 `kernelbuffer_size` 设为整数 256 MiB。需要修改时保留原配置备份、属主和权限，原子替换并回读。回读失败时尝试恢复原配置并终止测试。测试成功后保留更新后的配置。
 - `ALLSPARK_INFER_KERNEL_BUFFER_MODE=check` 只读检查生效的 profile，按进程名、板端环境指定的 profile、`default` 的顺序选择。可通过 `ALLSPARK_INFER_WORKER` 覆盖默认进程名 `npu_worker`，`ALLSPARK_INFER_PROFILE` 填写板端启动器设置的 `RUNTIME_ASYNC_COPY_BUFFER_CONFIG_PROFILE`。选中的值不是 256 MiB 时退出 2。`doctor` 始终使用此策略。
@@ -121,7 +133,7 @@ GX815P 默认使用 `ACLIB_VERSION="develop"`。Release 构建按目标下载以
 
 ## ASIC 板端 CI
 
-使用 `ci/allspark_ci/Jenkinsfile.asic` 创建 Pipeline from SCM 作业。Build 先在 x86-64 agent 上用 ADK 交叉编译 AArch64 测试程序。Test 再申请一块共享板，通过上位机部署到 NFS，在 GX815P A-core 原生执行。测试包携带 ACLib，Runtime、inference API 和 NXMAP 由板端 `/usr/local/lib` 提供。
+使用 `ci/allspark_ci/Jenkinsfile.asic` 创建 Pipeline from SCM 作业。Build 先在 x86-64 agent 上用 ADK 交叉编译 AArch64 测试程序。Test 再申请一块共享板，通过上位机部署到 NFS，在 GX815P A-core 原生执行。The payload includes ACLib and a fallback Runtime from the pinned AArch64 release_v0.25.0 ADK. NXMAP, nx_buffer and nx_log must come from the board.
 
 ### Jenkins 配置
 
@@ -156,7 +168,7 @@ A-core 在本轮共享目录的 `work/` 下解压、执行并清理临时文件�
 
 所有 profile 的 `kernelbuffer_size` 都需为 256 MiB。`apply` 在持锁、设备空闲且库检查通过后备份原文件，原子更新并回读，写入或回读失败时恢复备份，更新成功后保留 256 MiB。原文件保存在本轮板端报告的 `kernelbuffer.before.json` 中，`final-result.json` 的 `board_preflight` 记录原值和更新列表。外部站点通过 `ALLSPARK_ASIC_CONFIG` 覆盖拓扑时，只有显式设置 `"dedicated": true` 才允许写入。仍支持旧站点的 `host_ssh`、`board_ssh`、`host_runs_root`、`board_runs_root` 和预配置 SSH 认证。可用 `expected_model` 精确校验设备树型号，也可按需设置 `profile_env`、`runtime_log` 和 `runtime_sha256`。
 
-板端仅在执行测试程序时通过 `LD_PRELOAD` 显式加载 `runtime_lib_dir` 下的 `libruntime.so`，默认为 `/usr/local/lib/libruntime.so`。ASIC 预检保留相同的 `LD_LIBRARY_PATH`，运行 `ldd` 时不设置 `LD_PRELOAD`，避免启动检查工具时初始化 Runtime。`device-init` 在初始化后读取自身的 `/proc/self/maps`，确认只加载了指定的板端 Runtime 和本轮测试包中的 `libop.so`。实际路径保存在 `results/final-result.json` 的 `loaded_libraries` 字段中。若测试调用了缺失的符号，进程仍会失败。
+ASIC checks `runtime_lib_dir` (default `/usr/local/lib`) first, then the payload Runtime on binding failure. Both probes use `ldd` without preloading or forcing lazy symbol resolution. The site hash baseline still applies after selection. Only test processes preload the selected `libruntime.so`. The device-init test verifies the Runtime and ACLib in `/proc/self/maps` and records `loaded_libraries`. A missing symbol at execution time fails the test.
 
 板端 `ldd` 检查失败时，先查看 Jenkins 控制台或 `test-console.log`。控制器在 `results/final-result.json` 的 `ldd` 字段中保留程序名、退出码、完整输出、预加载库、动态库搜索路径及板端 ldd 和 glibc 版本，并在 `results/` 下写入 `attempt-*.ldd` 供 Jenkins 归档。版本工具不可用时，报告会保留原始依赖错误。
 

@@ -73,6 +73,8 @@ GGML_BACKEND_API void ggml_backend_allspark_get_device_description(int device, c
 /**
  * @brief Queries the free and total device memory in bytes.
  *
+ * On SIM runtimes without native statistics, the estimate is bounded by host,
+ * cgroup and device capacity. GGML_ALLSPARK_SIM_MEMORY_MIB can lower the cap.
  * Both output pointers must be valid. Both sizes are zero on failure or for an
  * invalid device.
  *

@@ -187,7 +187,7 @@ bool ggml_allspark_dense_f32_binary(const ggml_tensor * dst);
  * @param device Expected AllSpark device.
  * @param spans Validated byte spans in src0, src1, dst order.
  * @param route Selected implementation, valid only on success.
- * @return False for invalid storage or unsupported ADD overlap.
+ * @return False for invalid storage.
  */
 bool ggml_allspark_check_binary_storage(const ggml_tensor * dst, int device, const std::array<size_t, 3> & spans,
         ggml_allspark_binary_route & route);

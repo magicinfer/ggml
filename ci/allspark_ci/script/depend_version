@@ -5,10 +5,10 @@ ART_SUB_VERSION="newest"
 RUNTIME_BASE_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Components/allspark-runtime"
 ART_SHA256=""
 ART_SHA256_UBUNTU24=""
-RUNTIME_X86_INFER_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Components/allspark-runtime/release_v0.25.0/allspark-runtime_release_v0.25.0.mirage.newest.tar.gz"
-RUNTIME_X86_INFER_SHA256=""
+RUNTIME_X86_INFER_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Components/allspark-runtime/release_v1.0.8/allspark-runtime_release_v1.0.8.tar.gz"
+RUNTIME_X86_INFER_SHA256="de9d76ed3388047266116581d2b5c6967efe7674fd7e1cde78afc70416cacd92"
 RUNTIME_AARCH64_ADK_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Components/allspark-runtime/release_v0.25.0/allspark-runtime_release_v0.25.0_adk.ubuntu24.newest.tar.gz"
-RUNTIME_AARCH64_ADK_SHA256=""
+RUNTIME_AARCH64_ADK_SHA256="11baa3a62cfbecb94a779f503638baa45219958ba61bb6ffda8a278f1f7942c4"
 
 ############### ACLIB install config ##################
 # ACLIB_VERSION selects the package for SIM, infer, and aarch64.

@@ -24,12 +24,27 @@
 #endif
 
 #include <array>
+#include <iosfwd>
 #include <memory>
 #include <variant>
 #include <vector>
 
 constexpr size_t GGML_ALLSPARK_ALIGNMENT = 256;
 constexpr size_t GGML_ALLSPARK_WORKSPACE_ALIGNMENT = 2 * 1024 * 1024;
+
+namespace ggml_allspark {
+
+struct memory_info {
+    size_t free = 0;
+    size_t total = 0;
+
+    void constrain(size_t limit, size_t used);
+};
+
+memory_info host_memory(std::istream & input);
+memory_info sim_memory(size_t allocated, size_t device_limit, const char * limit_mib);
+
+} // namespace ggml_allspark
 
 /**
  * @brief Checks a runtime status and reports an error on failure.
@@ -225,6 +240,9 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::ExpOp>, std::unique_ptr<allspark::aclib::ExpOp_>,
                  std::unique_ptr<allspark::aclib::LogOp>, std::unique_ptr<allspark::aclib::LogOp_>,
                  std::unique_ptr<allspark::aclib::CosOp>, std::unique_ptr<allspark::aclib::CosOp_>,
+                 std::unique_ptr<allspark::aclib::GeluQuickOp>, std::unique_ptr<allspark::aclib::GeluQuickOp_>,
+                 std::unique_ptr<allspark::aclib::AddIdOp>, std::unique_ptr<allspark::aclib::Im2colOp>,
+                 std::unique_ptr<allspark::aclib::Dsv4HcPreGatedOp>, std::unique_ptr<allspark::aclib::Dsv4HcPostOp>,
                  std::unique_ptr<allspark::aclib::ZerosOp>, std::unique_ptr<allspark::aclib::PadOp>,
                  std::unique_ptr<allspark::aclib::AvgPool1dOp>, std::unique_ptr<allspark::aclib::AvgPool2dOp>,
                  std::unique_ptr<allspark::aclib::MaxPool1dOp>, std::unique_ptr<allspark::aclib::MaxPool2dOp>,
@@ -232,13 +250,15 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::ArgmaxOp>, std::unique_ptr<allspark::aclib::FullOp>,
                  std::unique_ptr<allspark::aclib::MeanOp>,
                  std::unique_ptr<allspark::aclib::ArangeOp>, std::unique_ptr<allspark::aclib::FullLikeOp>,
-                 std::unique_ptr<allspark::aclib::FillOp>, std::unique_ptr<allspark::aclib::GgmlLightningIndexerOp>,
+                 std::unique_ptr<allspark::aclib::FillOp>, std::unique_ptr<allspark::aclib::LightningIndexerOp>,
                  std::unique_ptr<allspark::aclib::EinsumOp>, std::unique_ptr<allspark::aclib::CopyOp>,
                  std::unique_ptr<allspark::aclib::ConcatOp>, std::unique_ptr<allspark::aclib::TopkOp>,
                  std::unique_ptr<allspark::aclib::ArgsortOp>,
                  std::unique_ptr<allspark::aclib::InterpolateOp>, std::unique_ptr<allspark::aclib::IndexSelectOp>,
                  std::unique_ptr<allspark::aclib::CastOp>, std::unique_ptr<allspark::aclib::ScatterOp_>,
-                 std::unique_ptr<allspark::aclib::DequantizeOp>,
+                 std::unique_ptr<allspark::aclib::DequantizeOp>, std::unique_ptr<allspark::aclib::QuantizeOp>,
+                 std::unique_ptr<allspark::aclib::GatherOp>, std::unique_ptr<allspark::aclib::MaxOp>,
+                 std::unique_ptr<allspark::aclib::NanToNumOp>, std::unique_ptr<allspark::aclib::BitwiseOrOp>,
                  std::unique_ptr<allspark::aclib::DiagEmbedOp>, std::unique_ptr<allspark::aclib::SolveTriangularOp>,
                  std::unique_ptr<allspark::aclib::LayerNormOp>, std::unique_ptr<allspark::aclib::RmsNormOp>,
                  std::unique_ptr<allspark::aclib::L2NormOp>, std::unique_ptr<allspark::aclib::L2NormOp_>,
@@ -246,6 +266,8 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::GroupNormOp>, std::unique_ptr<allspark::aclib::GroupNormOp_>,
                  std::unique_ptr<allspark::aclib::MmOp>, std::unique_ptr<allspark::aclib::MatmulOp>,
                  std::unique_ptr<allspark::aclib::CumsumOp>, std::unique_ptr<allspark::aclib::SoftmaxOp>,
+                 std::unique_ptr<allspark::aclib::SoftMaxInplaceOp>,
+                 std::unique_ptr<allspark::aclib::SoftMaxExtOp>, std::unique_ptr<allspark::aclib::SoftMaxExtInplaceOp>,
                  std::unique_ptr<allspark::aclib::RollOp>,
                  std::unique_ptr<allspark::aclib::SquareOp>, std::unique_ptr<allspark::aclib::SquareOp_>,
                  std::unique_ptr<allspark::aclib::SinOp>, std::unique_ptr<allspark::aclib::SinOp_>,
@@ -257,8 +279,11 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::HardsigmoidOp>, std::unique_ptr<allspark::aclib::HardsigmoidOp_>,
                  std::unique_ptr<allspark::aclib::Expm1Op>, std::unique_ptr<allspark::aclib::Expm1Op_>,
                  std::unique_ptr<allspark::aclib::ActAndMulOp>, std::unique_ptr<allspark::aclib::RopeOp>,
+                 std::unique_ptr<allspark::aclib::RegluOp>, std::unique_ptr<allspark::aclib::GegluOp>,
+                 std::unique_ptr<allspark::aclib::GegluErfOp>, std::unique_ptr<allspark::aclib::GegluQuickOp>,
                  std::unique_ptr<allspark::aclib::FusedRecurrentGatedDeltaRuleOp>,
-                 std::unique_ptr<allspark::aclib::MulOp_>, std::unique_ptr<allspark::aclib::FmaOp_>> op;
+                 std::unique_ptr<allspark::aclib::MulOp_>, std::unique_ptr<allspark::aclib::FmaOp_>,
+                 std::unique_ptr<allspark::aclib::XieluOp>> op;
 
     /**
      * @brief Uploads optional index data immediately before the consuming task.
@@ -451,6 +476,7 @@ struct ggml_backend_allspark_context {
     rtStream_t stream = nullptr;
     allspark::aclib::Context aclib;
     ggml_allspark_pool pool;
+    void * iq4_nl_table = nullptr; // Device-resident pairs of decoded low and high nibbles.
     std::vector<std::unique_ptr<ggml_allspark_inflight_op>> inflight;
 
     std::shared_ptr<ggml_allspark_graph_cache> graph_cache;

@@ -3,6 +3,96 @@
 #include "common.h"
 
 /**
+ * @brief Checks XIELU metadata and recoverable raw attributes.
+ * @param dst XIELU output and input metadata.
+ * @return True when the node can be submitted.
+ */
+bool ggml_allspark_supports_xielu(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues XIELU with conversion and bounded tiles as needed.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Supported XIELU output and input.
+ * @return True if all work was submitted.
+ */
+bool ggml_allspark_xielu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks ADD_ID types, shapes and row strides.
+ * @param dst Indexed addition node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_add_id(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues indexed row addition.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported ADD_ID node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_add_id(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks IM2COL types, contiguous layouts and attributes.
+ * @param dst Window extraction node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_im2col(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a one- or two-dimensional window extraction.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported IM2COL node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_im2col(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks the gated DSV4_HC_PRE path and its descriptors.
+ * @param dst Reduction node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_dsv4_hc_pre(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues the gated DSV4_HC_PRE reduction.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported DSV4_HC_PRE node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_dsv4_hc_pre(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks DSV4_HC_POST types and tensor descriptors.
+ * @param dst Residual mixing node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_dsv4_hc_post(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues DSV4_HC_POST with an optional mixing matrix.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported DSV4_HC_POST node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_dsv4_hc_post(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks GELU_QUICK tensor types and row-contiguous input layouts.
+ * @param dst Unary node with independent or in-place output.
+ * @return True when ACLIB can represent the node.
+ */
+bool ggml_allspark_supports_gelu_quick(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues GELU_QUICK with its matching storage variant.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported unary node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_gelu_quick(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks ACC metadata for F32 accumulation into a subview.
  * @param dst The accumulation node and its two inputs.
  * @return True when the ACLIB descriptors are representable.
@@ -95,19 +185,20 @@ bool ggml_allspark_supports_cumsum(const ggml_tensor * dst);
 bool ggml_allspark_cumsum(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks an unmasked, unscaled F32 softmax node.
+ * @brief Checks a continuous F32 softmax node and optional mask.
  * @param dst The softmax node and input.
  * @return True when the node can be represented by ACLIB.
  */
 bool ggml_allspark_supports_soft_max(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues an unmasked F32 row-wise softmax.
+ * @brief Enqueues F32 softmax with optional mask and in-place output.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported softmax node.
  * @return True if the operation was submitted.
  */
 bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
 
 /**
  * @brief Checks a packed or split SwiGLU node.
@@ -146,6 +237,41 @@ bool ggml_allspark_swiglu_oai(ggml_backend_allspark_context & ctx, ggml_tensor *
  */
 bool ggml_allspark_swiglu_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
+/** @brief Checks elementwise inputs for row-wise ACLIB submission.
+ * @param dst The node and its one or two inputs.
+ * @param input_divisor Ratio between input and output row widths.
+ * @return True if its type, shape and row strides are representable.
+ */
+bool ggml_allspark_supports_elementwise_rows(const ggml_tensor * dst, int64_t input_divisor);
+
+/** @brief Submits ReGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_reglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits erf GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu_erf(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits quick GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu_quick(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
 /** @brief Checks STEP metadata for representable nonempty floating tensors.
  * @param dst The unary node and source.
  * @return True if descriptors can be submitted.
@@ -175,14 +301,14 @@ bool ggml_allspark_supports_top_k(const ggml_tensor * dst);
 bool ggml_allspark_top_k(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks floating-point dot types, batch ratios and matrix layouts.
+ * @brief Checks floating-point, Q8_0 x Q8_0 and Q8_0 or IQ4_NL x F32 products.
  * @param dst Matrix multiplication node.
  * @return True for supported matrix pairs with a contiguous F32 result.
  */
 bool ggml_allspark_supports_mul_mat(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues batched Mm with stream-local operand conversion.
+ * @brief Enqueues batched F32 Mm with stream-local conversion of quantized or floating operands.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported matrix multiplication node.
  * @return True if every batch was submitted.
@@ -192,7 +318,7 @@ bool ggml_allspark_mul_mat(ggml_backend_allspark_context & ctx, ggml_tensor * ds
 /**
  * @brief Checks logical copies, scalar casts and Q4_0/Q8_0 decoding.
  * @param dst Copy node and source tensor.
- * @return True for representable nonempty copies.
+ * @return True for supported copies, including empty views.
  */
 bool ggml_allspark_supports_cpy(const ggml_tensor * dst);
 
@@ -290,7 +416,7 @@ bool ggml_allspark_validate_rows(ggml_backend_allspark_context & ctx, const ggml
  * @brief Checks GET_ROWS metadata without requiring allocated device buffers.
  *
  * @param dst A dense I32 result for I32 tables, or F32 for F32, F16, BF16,
- * F8_E4M3, Q4_0 and Q8_0 tables. Indices must be I32.
+ * F8_E4M3, Q4_0, Q4_1 and Q8_0 tables. Indices must be I32.
  * @return True if the table, indices and result have compatible layouts.
  */
 bool ggml_allspark_supports_get_rows(const ggml_tensor * dst);
@@ -302,19 +428,22 @@ bool ggml_allspark_supports_get_rows(const ggml_tensor * dst);
  * @param dst Supported node with a result separate from both inputs.
  * @return True if all operations were submitted successfully.
  *
- * @note Row indices may repeat and must be in [0, src0->ne[1]).
+ * @note Q4_0 and Q8_0 decode only the selected rows. Indices may repeat
+ * and must be in [0, src0->ne[1]).
  */
 bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks SET_ROWS scalar tensor metadata for ACLIB submission.
+ * @brief Checks scalar SET_ROWS and F32 updates into Q4_0 or Q8_0 rows.
+ *
  * @param dst The output node and its update, index and destination sources.
- * @return True when the scalar path can be represented.
+ * @return True for supported conversions and layouts.
  */
 bool ggml_allspark_supports_set_rows(const ggml_tensor * dst);
 
 /**
  * @brief Enqueues in-place row updates and needed conversions.
+ *
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The SET_ROWS node and its sources.
  * @return True when all operations are submitted.

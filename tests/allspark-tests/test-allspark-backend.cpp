@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <sstream>
 #include <vector>
 
 #include <spawn.h>
@@ -24,6 +25,56 @@
 static void print_test(ggml_backend_dev_t dev, const char * test, const char * status) {
     printf("AllSpark backend: test=%s backend=%s device=%s %s\n", test, ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), status);
     fflush(stdout);
+}
+
+static bool test_device_memory(ggml_backend_dev_t dev) {
+    using namespace ggml_allspark;
+    std::istringstream host("MemTotal: 16384 kB\nMemFree: 1 kB\nMemAvailable: 12288 kB\n");
+    std::istringstream missing("MemTotal: 16384 kB\n");
+    constexpr size_t mib = 1024 * 1024;
+    auto info = host_memory(host);
+    if (info.total != 16 * mib || info.free != 12 * mib || host_memory(missing).total != 0) {
+        return false;
+    }
+    info.constrain(10 * mib, 9 * mib);
+    info.constrain(8 * mib, 2 * mib);
+    if (info.total != 8 * mib || info.free != mib) {
+        return false;
+    }
+    info.constrain(8 * mib, 9 * mib);
+    if (info.free != 0 || sim_memory(0, 0, "32x").total != 0) {
+        return false;
+    }
+
+    size_t free, total;
+    ggml_backend_dev_memory(dev, &free, &total);
+    if (!total || free > total) {
+        return false;
+    }
+    rtNpuMemInfo native{};
+    const auto status = rtNpuMemGetInfo(&native);
+    if (status == rtSuccess) {
+        return total == native.npuTotal;
+    }
+    if (status != rtErrorNotYetImplemented) {
+        return false;
+    }
+
+    // A small cap makes the buffer delta independent of other host processes.
+    const char * cap = "GGML_ALLSPARK_SIM_MEMORY_MIB";
+    const char * previous = std::getenv(cap);
+    const bool had_cap = previous != nullptr;
+    const std::string saved = had_cap ? previous : "";
+    if (setenv(cap, "8", 1) != 0) {
+        return false;
+    }
+    ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), 2 * mib));
+    ggml_backend_dev_memory(dev, &free, &total);
+    bool ok = buffer && total == 8 * mib && free == 6 * mib;
+    buffer.reset();
+    ggml_backend_dev_memory(dev, &free, &total);
+    const int restored = had_cap ? setenv(cap, saved.c_str(), 1) : unsetenv(cap);
+    return restored == 0 && ok && total == 8 * mib && free == total;
 }
 
 struct test_graph {
@@ -87,7 +138,7 @@ static bool test_capabilities(ggml_backend_dev_t dev) {
     // Metadata-only nodes are always supported.
     return ggml_backend_dev_supports_op(dev, view) &&
         ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), half, a)) &&
-        ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), a, half));
+        !ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), a, half));
 }
 
 static bool test_roundtrip(ggml_backend_dev_t dev, ggml_tensor * tensor, const std::array<float, 8> & input) {
@@ -1042,8 +1093,24 @@ static void test_invalid_bindings(ggml_backend_t backend) {
     g.output->op = GGML_OP_MUL;
     g.output->data = output;
     g.sum->view_src = nullptr;
-    g.sum->data = (char *) g.a->data + sizeof(float);
+    g.sum->data = (char *) g.a->data + 1;
     reject();
+
+    // An aligned partial overlap stages ADD. A failed copyback must leave
+    // the submitted task alive and prevent the following MUL from running.
+    g.sum->data = (char *) g.a->data + sizeof(float);
+    static const auto copy = ctx.memcpy_async;
+    static void * target;
+    target = g.sum->data;
+    ctx.memcpy_async = +[](void * dst, const void * src, size_t size, rtMemcpyKind kind, rtStream_t stream) {
+        return dst == target ? rtErrorInvalidValue : copy(dst, src, size, kind, stream);
+    };
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend, g.graph) == GGML_STATUS_FAILED);
+    GGML_ASSERT(ctx.inflight.size() == 1);
+    ctx.memcpy_async = copy;
+    ggml_backend_synchronize(backend);
+    ggml_backend_tensor_get(g.a, result.data(), 0, sizeof(result));
+    GGML_ASSERT(result == input);
 }
 
 static void test_natural_reuse(ggml_backend_t backend, ggml_backend_t cpu, bool multiply_a) {
@@ -1854,6 +1921,12 @@ int main(int argc, char ** argv) {
     if (graph_only) {
         return 0;
     }
+    print_test(dev, "device-memory", "begin");
+    if (!test_device_memory(dev)) {
+        print_test(dev, "device-memory", "failed");
+        return 1;
+    }
+    print_test(dev, "device-memory", "passed");
     for (const char * name : { "synchronize", "async-copy" }) {
         if (!test_fatal_case(argv[0], name)) {
             fprintf(stderr, "AllSpark backend: fatal case %s failed\n", name);

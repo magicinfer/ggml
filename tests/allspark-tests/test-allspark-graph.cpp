@@ -4,6 +4,7 @@
 #include "ggml-cpp.h"
 #include "ggml-allspark/common.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -325,9 +326,18 @@ static void test_temporary_reuse() {
     }
     GGML_ASSERT(cache.captures == 2 && cache.hits == 6 && cache.evictions == 1);
     GGML_ASSERT(state.inflight_graphs.size() == 2 && state.pool.blocks.size() >= 3);
+    // GET_ROWS gathers packed rows before decoding. CPY decodes directly,
+    // so only blocks actually borrowed by both graphs have two references.
+    size_t shared = 0;
     for (const auto & block : state.pool.blocks) {
-        GGML_ASSERT(block->graph_refs == 2 && !block->used);
+        size_t owners = 0;
+        for (const auto & graph : state.inflight_graphs) {
+            owners += std::find(graph->blocks.begin(), graph->blocks.end(), block.get()) != graph->blocks.end();
+        }
+        GGML_ASSERT(owners > 0 && block->graph_refs == owners && !block->used);
+        shared += owners == 2 && block->graph_temporary;
     }
+    GGML_ASSERT(shared > 0);
     ggml_backend_synchronize(backend.get());
     GGML_ASSERT(state.pool.stats.graph_bytes == state.pool.stats.reserved_bytes);
     for (int i = 0; i < 2; ++i) {

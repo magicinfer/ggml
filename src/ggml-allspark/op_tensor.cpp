@@ -278,8 +278,15 @@ bool ggml_allspark_prepare_cpy(const ggml_tensor * dst, ggml_allspark_cpy_plan &
         return false;
     }
     size_t in_span, out_span;
-    if (!ggml_allspark_storage_layout(src, false, in_span) || !ggml_allspark_storage_layout(dst, true, out_span) ||
-        ggml_nelements(src) != ggml_nelements(dst) || target->type != dst->type ||
+    const bool empty = ggml_is_empty(dst);
+    if (empty) {
+        if (!ggml_is_empty(src) || !ggml_allspark_nbytes(src, in_span) || !ggml_allspark_nbytes(dst, out_span)) {
+            return false;
+        }
+    } else if (!ggml_allspark_storage_layout(src, false, in_span) || !ggml_allspark_storage_layout(dst, true, out_span)) {
+        return false;
+    }
+    if (ggml_nelements(src) != ggml_nelements(dst) || target->type != dst->type ||
         !ggml_are_same_shape(target, dst) || !ggml_are_same_stride(target, dst) ||
         (target->data && dst->data && target->data != dst->data)) {
         return false;
@@ -290,7 +297,7 @@ bool ggml_allspark_prepare_cpy(const ggml_tensor * dst, ggml_allspark_cpy_plan &
     plan.raw = src->type == dst->type;
     plan.count = ggml_nelements(dst) / ggml_blck_size(dst->type);
     plan.bytes = ggml_type_size(dst->type);
-    plan.overlap = src->data && dst->data && ggml_allspark_ranges_overlap(src->data, in_span, dst->data, out_span);
+    plan.overlap = !empty && src->data && dst->data && ggml_allspark_ranges_overlap(src->data, in_span, dst->data, out_span);
     plan.clamp = !plan.raw && dst->type == GGML_TYPE_F8_E4M3;
     plan.decode = (src->type == GGML_TYPE_Q4_0 || src->type == GGML_TYPE_Q4_1 || src->type == GGML_TYPE_Q8_0) && dst->type == GGML_TYPE_F32;
     if (plan.raw) {
@@ -324,15 +331,24 @@ bool ggml_allspark_prepare_mm(const ggml_tensor * dst, ggml_allspark_mm_plan & p
     const auto * a = dst->src[0];
     const auto * b = dst->src[1];
     size_t out_span;
-    const bool q8 = a->type == GGML_TYPE_Q8_0 && b->type == GGML_TYPE_Q8_0;
-    if ((!q8 && (!ggml_allspark_is_float(a->type) || !ggml_allspark_is_float(b->type))) ||
+    const bool iq4 = a->type == GGML_TYPE_IQ4_NL;
+    const bool q8 = a->type == GGML_TYPE_Q8_0 && (b->type == GGML_TYPE_Q8_0 || b->type == GGML_TYPE_F32);
+    const bool quantized = q8 || (iq4 && b->type == GGML_TYPE_F32);
+    if ((!quantized && (!ggml_allspark_is_float(a->type) || !ggml_allspark_is_float(b->type))) ||
         (a->type == GGML_TYPE_BF16 && b->type == GGML_TYPE_F16) ||
         a->nb[0] != ggml_type_size(a->type) || b->nb[0] != ggml_type_size(b->type) || ggml_is_transposed(a) ||
         !ggml_allspark_storage_layout(dst, true, out_span) || !ggml_is_contiguous(dst) ||
         a->ne[0] < 0 || a->ne[0] != b->ne[0] || dst->ne[0] != a->ne[1] || dst->ne[1] != b->ne[1]) {
         return false;
     }
-    if (q8 && (a->ne[0] <= 0 || a->ne[0] % 32)) return false;
+    if (quantized && (a->ne[0] <= 0 || a->ne[0] % 32)) return false;
+    if (quantized) {
+        // Every quantized row starts with an F16 block scale.
+        for (const auto * src : { a, b }) {
+            if (src->type == GGML_TYPE_F32) continue;
+            if ((uintptr_t(src->data) | src->view_offs | src->nb[1] | src->nb[2] | src->nb[3]) % sizeof(ggml_fp16_t)) return false;
+        }
+    }
     if (const auto * scale = dst->src[2]) {
         size_t scale_span;
         if (scale->type != GGML_TYPE_F32 || (!ggml_is_scalar(scale) &&
@@ -366,11 +382,40 @@ bool ggml_allspark_prepare_mm(const ggml_tensor * dst, ggml_allspark_mm_plan & p
     plan.r2 = b->ne[2] / a->ne[2];
     plan.r3 = b->ne[3] / a->ne[3];
     plan.round_bf16 = a->type == GGML_TYPE_BF16 && b->type == GGML_TYPE_F32 && prec != GGML_PREC_F32;
-    // Limit each conversion to 8 MiB or one complete dot product.
-    const int64_t rows = std::max<int64_t>(1, (8 * 1024 * 1024 / sizeof(float)) / a->ne[0]);
+    // IQ4_NL needs 16 indices, 32 lookup values, one scale and 32 outputs per block.
+    const int64_t tile_floats = 8 * 1024 * 1024 / sizeof(float);
+    const int64_t rows = std::max<int64_t>(1, iq4 ? tile_floats / (16 + 32 + 1 + 32) / (a->ne[0] / 32)
+                                                  : tile_floats / a->ne[0]);
     plan.tile_m = a->type == GGML_TYPE_F32 ? a->ne[1] : std::min(a->ne[1], rows);
     plan.tile_n = b->type == GGML_TYPE_F32 && !plan.round_bf16 ? b->ne[1] : std::min(b->ne[1], rows);
     return a->ne[0] <= INT64_MAX / 4 / std::max(plan.tile_m, plan.tile_n);
+}
+
+/**
+ * @brief Checks non-quantized binary types before binding ACLIB tensors.
+ *
+ * A wider ADD output alone cannot prevent rounding to the input type.
+ *
+ * @param tensor The binary destination with two valid sources.
+ * @return True if the operand types are supported.
+ */
+static bool ggml_allspark_supports_binary_types(const ggml_tensor * tensor) {
+    const ggml_type src0 = tensor->src[0]->type;
+    const ggml_type src1 = tensor->src[1]->type;
+    if (!ggml_allspark_is_float(src0) || (src1 != src0 && src1 != GGML_TYPE_F32)) {
+        return false;
+    }
+
+    switch (tensor->op) {
+        case GGML_OP_ADD:
+            return tensor->type == src0 || (src1 == GGML_TYPE_F32 && tensor->type == GGML_TYPE_F32);
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+            return tensor->type == src0;
+        default:
+            return false;
+    }
 }
 
 /**
@@ -390,17 +435,13 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
     const ggml_tensor * a = tensor->src[0];
     const ggml_tensor * b = tensor->src[1];
     const bool div = tensor->op == GGML_OP_DIV;
-    if (div && (tensor->src[2] || !ggml_allspark_is_float(a->type) || tensor->type != a->type ||
-                (b->type != a->type && b->type != GGML_TYPE_F32))) {
+    if ((div && tensor->src[2]) || !ggml_allspark_supports_binary_types(tensor)) {
         return false;
     }
     const std::array<const ggml_tensor *, 3> tensors = { a, b, tensor };
     for (size_t i = 0; i < tensors.size(); ++i) {
         plan.dtypes[i] = ggml_allspark_dtype(tensors[i]->type);
         if (plan.dtypes[i] == allspark::aclib::DataType::kDefault) {
-            return false;
-        }
-        if (tensor->op == GGML_OP_ADD && !ggml_allspark_is_float(tensors[i]->type)) {
             return false;
         }
         plan.element_sizes[i] = ggml_type_size(tensors[i]->type);
@@ -452,7 +493,7 @@ bool ggml_allspark_dense_f32_binary(const ggml_tensor * dst) {
  * @param device Device owning the three tensors.
  * @param spans Byte spans including any stride gaps.
  * @param route Direct, in-place or staged dispatch for this binding.
- * @return False for invalid storage or unsupported overlap.
+ * @return False for invalid storage.
  */
 bool ggml_allspark_check_binary_storage(const ggml_tensor * dst, int device, const std::array<size_t, 3> & spans,
         ggml_allspark_binary_route & route) {
@@ -488,12 +529,8 @@ bool ggml_allspark_check_binary_storage(const ggml_tensor * dst, int device, con
         route = overlap0 ? GGML_ALLSPARK_BINARY_SELF_0 : GGML_ALLSPARK_BINARY_SELF_1;
         return true;
     }
-    if (dst->op == GGML_OP_MUL) {
-        route = GGML_ALLSPARK_BINARY_STAGED;
-        return true;
-    }
-    GGML_LOG_ERROR("AllSpark: unsupported ADD output overlap for %s on device %d\n", dst->name, device);
-    return false;
+    route = GGML_ALLSPARK_BINARY_STAGED;
+    return true;
 }
 
 /**

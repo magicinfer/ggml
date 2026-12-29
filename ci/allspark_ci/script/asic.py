@@ -260,8 +260,9 @@ def binding_diagnostics(error, env):
     return details
 
 
-def check_board_bindings(payload, cases, attempt, env, expected):
+def check_board_bindings(payload, cases, attempt, env, expected, board_lib=None):
     runtime = expected["libruntime.so"].parent
+    board_lib = board_lib or runtime
     resolved = {}
     for case in cases:
         program = payload / "bin" / case["argv"][0]
@@ -272,8 +273,9 @@ def check_board_bindings(payload, cases, attempt, env, expected):
                 raise runner.RunError(f"unexpected ASIC dependency: {name}")
             if BOARD_LIBRARY.fullmatch(name):
                 path = Path(path).resolve(strict=True)
-                if runtime not in path.parents:
-                    raise runner.RunError(f"{name} must come from {runtime}: {path}")
+                root = runtime if name.startswith(("libruntime.so", "libinference_api.so")) else board_lib
+                if root not in path.parents:
+                    raise runner.RunError(f"{name} must come from {root}: {path}")
                 resolved[name] = path
     if not any(name.startswith("libnxmap.so") for name in resolved):
         raise runner.RunError("ASIC tests did not resolve a board NXMAP library")
@@ -402,10 +404,15 @@ def board_test(run_dir, payload, board, board_id):
                 with runtime_log.open("rb") as log:
                     status = os.fstat(log.fileno())
                 (attempt / "runtime.position").write_text(f"{status.st_dev} {status.st_ino} {status.st_size}\n")
+            board_lib = expected["libruntime.so"].parent
+
+            def probe():
+                return check_board_bindings(payload, cases, attempt, check_env, expected, board_lib)
+
             result["board_environment"] = {
                 "arch": platform.machine(), "kernel": platform.release(),
                 "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                "libraries": check_board_bindings(payload, cases, attempt, check_env, expected),
+                "libraries": runner.select_runtime(payload, check_env, expected, result, probe),
             }
             runner.write_json(attempt / "board-environment.json", result["board_environment"])
             check_library_baseline(result["board_environment"]["libraries"], board.get("runtime_sha256", {}))
