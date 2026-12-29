@@ -43,7 +43,7 @@ static bool check_binary_types(ggml_backend_dev_t device, decltype(&ggml_add) op
 }
 
 /**
- * @brief Checks short in-place segments with 16-bit operands.
+ * @brief Checks partially overlapping 16-bit operands.
  *
  * @param device AllSpark backend.
  * @param cpu Reference backend.
@@ -66,7 +66,7 @@ static bool check_half_overlap(ggml_backend_t device, ggml_backend_t cpu, declty
             values[i] = type == GGML_TYPE_F16 ? ggml_fp32_to_fp16(value) : ggml_fp32_to_bf16(value).bits;
         }
         ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
-        if (!cpu_view_result(cpu, graph, expected) ||
+        if (!cpu_snapshot_result(cpu, graph, expected) ||
             ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
         ggml_backend_tensor_get(x, values.data(), 0, ggml_nbytes(x));
         if (values != expected) return false;
@@ -78,7 +78,7 @@ static bool check_half_overlap(ggml_backend_t device, ggml_backend_t cpu, declty
  * @brief Exercises in-place arithmetic on views of a device-produced tensor.
  *
  * Check disjoint interleaved rows, a repeated input with overlapping rows,
- * and a partially aliased right operand against a CPU graph with the same aliases.
+ * and a partially aliased right operand against the original input values.
  *
  * @param device AllSpark backend producing the base tensor.
  * @param cpu Fallback backend.
@@ -87,9 +87,9 @@ static bool check_half_overlap(ggml_backend_t device, ggml_backend_t cpu, declty
  */
 static bool check_binary_views(ggml_backend_t device, ggml_backend_t cpu, decltype(&ggml_add) inplace) {
     if (!check_half_overlap(device, cpu, inplace)) return false;
-    enum class layout { INTERLEAVED, REPEATED, ALIASED, LIVE_REPEAT, SHIFTED_ROW };
+    enum class layout { INTERLEAVED, REPEATED, ALIASED, ALIASED_REPEAT, SHIFTED_ROW };
     for (auto kind : { layout::INTERLEAVED, layout::REPEATED, layout::ALIASED,
-                       layout::LIVE_REPEAT, layout::SHIFTED_ROW }) {
+                       layout::ALIASED_REPEAT, layout::SHIFTED_ROW }) {
         ggml_context_ptr inputs(ggml_init({ 2 * ggml_tensor_overhead(), nullptr, true }));
         ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
         if (!inputs || !ctx) return false;
@@ -100,10 +100,10 @@ static bool check_binary_views(ggml_backend_t device, ggml_backend_t cpu, declty
         auto * x = ggml_add(ctx.get(), a, b);
         const int plane = kind == layout::INTERLEAVED ? 96 : 192;
         const int offset = kind == layout::SHIFTED_ROW ? 64 : (kind == layout::ALIASED ? 16 : 0);
-        const int width = kind == layout::REPEATED || kind == layout::LIVE_REPEAT ? 16 : 32;
+        const int width = kind == layout::REPEATED || kind == layout::ALIASED_REPEAT ? 16 : 32;
         const int stride = kind == layout::REPEATED ? 8 : 64;
         auto * lhs = ggml_view_3d(ctx.get(), x, 32, 3, 2, x->nb[1], plane * sizeof(float), offset * sizeof(float));
-        auto * right = offset || kind == layout::LIVE_REPEAT ? x : b;
+        auto * right = offset || kind == layout::ALIASED_REPEAT ? x : b;
         auto * rhs = ggml_view_3d(ctx.get(), right, width, 3, 2, stride * sizeof(float), x->nb[1] * 3, 0);
         auto * out = inplace(ctx.get(), lhs, rhs);
         auto * invalid = ggml_view_3d(ctx.get(), x, 32, 3, 2, x->nb[1], 80 * sizeof(float), 0);
@@ -128,7 +128,7 @@ static bool check_binary_views(ggml_backend_t device, ggml_backend_t cpu, declty
         }
         ggml_backend_tensor_set(a, av.data(), 0, ggml_nbytes(a));
         ggml_backend_tensor_set(b, bv.data(), 0, ggml_nbytes(b));
-        if (!cpu_view_result(cpu, graph, expected) ||
+        if (!cpu_snapshot_result(cpu, graph, expected) ||
             ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) return false;
         ggml_backend_tensor_get(x, actual.data(), 0, ggml_nbytes(x));
         for (size_t i = 0; i < actual.size(); ++i) {

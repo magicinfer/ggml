@@ -65,7 +65,7 @@ static bool check_set(ggml_backend_t device, ggml_backend_t cpu, ggml_type type,
  * @param cpu Reference backend.
  * @param inplace Select an aliased patch or a separate base copy.
  * @param type Storage type for the bitwise copy.
- * @return True if live reads match CPU and independent copies preserve the patch.
+ * @return True if both update modes preserve the original patch.
  */
 static bool check_patch_overlap(ggml_backend_t device, ggml_backend_t cpu, bool inplace, ggml_type type) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
@@ -90,7 +90,7 @@ static bool check_patch_overlap(ggml_backend_t device, ggml_backend_t cpu, bool 
     for (size_t i = 0; i < values.size(); ++i) values[i] = float(i + 100);
     ggml_backend_tensor_set(base, expected.data(), 0, ggml_nbytes(base));
     ggml_backend_tensor_set(patch, values.data(), 0, ggml_nbytes(patch));
-    if (inplace && !cpu_view_result(cpu, graph, expected)) return false;
+    if (inplace && !cpu_snapshot_result(cpu, graph, expected)) return false;
     if (!ggml_backend_supports_op(device, out) || ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
     ggml_backend_tensor_get(out, actual.data(), 0, ggml_nbytes(out));
     if (!inplace) std::copy(values.begin(), values.end(), expected.begin() + 16);

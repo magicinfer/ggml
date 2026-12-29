@@ -157,7 +157,7 @@ static bool check_view(ggml_backend_t device, ggml_backend_t cpu, int offset, bo
         ggml_backend_tensor_set(target, expected.data(), 0, ggml_nbytes(target));
     }
     if (padded && !separate) {
-        if (!cpu_view_result(cpu, graph, expected)) return false;
+        if (!cpu_snapshot_result(cpu, graph, expected)) return false;
     } else {
         for (int i = 0; i < 24; ++i) {
             expected[dst_offset + (padded ? i / 6 * 8 + i % 6 : i)] = input[src_offset + i];
@@ -171,13 +171,13 @@ static bool check_view(ggml_backend_t device, ggml_backend_t cpu, int offset, bo
 }
 
 /**
- * @brief Checks that a strided copy consumes the preceding row's stores.
+ * @brief Checks that a strided copy reads each row before it is overwritten.
  *
  * @param device AllSpark backend.
  * @param cpu Reference backend.
  * @return True when the copied data and padding match the CPU view.
  */
-static bool check_row_dependency(ggml_backend_t device, ggml_backend_t cpu) {
+static bool check_row_snapshot(ggml_backend_t device, ggml_backend_t cpu) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * base = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 64, 8);
     auto * src = ggml_view_2d(ctx.get(), base, 32, 7, base->nb[1], 0);
@@ -189,7 +189,7 @@ static bool check_row_dependency(ggml_backend_t device, ggml_backend_t cpu) {
     std::vector<float> values(512), expected(512);
     for (size_t i = 0; i < values.size(); ++i) values[i] = float(i);
     ggml_backend_tensor_set(base, values.data(), 0, ggml_nbytes(base));
-    if (!cpu_view_result(cpu, graph, expected) ||
+    if (!cpu_snapshot_result(cpu, graph, expected) ||
         ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
     ggml_backend_tensor_get(base, values.data(), 0, ggml_nbytes(base));
     return values == expected;
@@ -304,7 +304,7 @@ int main() {
     ggml_backend_ptr device(ggml_backend_init_by_name("allspark:0", nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     if (!device || !cpu || !check_empty_state(device.get(), cpu.get()) ||
-        !check_row_dependency(device.get(), cpu.get()) ||
+        !check_row_snapshot(device.get(), cpu.get()) ||
         !check_support(device.get()) || !check_view(device.get(), cpu.get(), 0, false) ||
         !check_view(device.get(), cpu.get(), 3, false) || !check_view(device.get(), cpu.get(), -3, false) ||
         !check_view(device.get(), cpu.get(), 0, true) || !check_view(device.get(), cpu.get(), 1, true, true) ||

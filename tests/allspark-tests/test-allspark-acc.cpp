@@ -126,14 +126,14 @@ static bool check_bound_patch(ggml_backend_t device) {
 }
 
 /**
- * @brief Checks the mixed scheduler and all columns against the CPU graph.
+ * @brief Checks the mixed scheduler and all columns against the original patch.
  *
  * @param device AllSpark backend producing the base tensor.
  * @param cpu Fallback backend.
  * @param src_col Patch start in floats.
  * @param dst_col Destination start in floats.
  * @param stride Source row stride in floats.
- * @param width Number of columns, including any scalar tail.
+ * @param width Number of columns, including odd widths.
  * @return True for a single device split with the expected in-place result.
  */
 static bool check_scheduled_span(ggml_backend_t device, ggml_backend_t cpu, int src_col, int dst_col,
@@ -172,10 +172,10 @@ static bool check_scheduled_span(ggml_backend_t device, ggml_backend_t cpu, int 
         }
         ggml_backend_tensor_set(a, values.data(), 0, ggml_nbytes(a));
         std::vector<float> expected(values.size());
-        if (!cpu_view_result(cpu, graph, expected) ||
+        if (!cpu_snapshot_result(cpu, graph, expected) ||
             ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) return false;
         ggml_backend_tensor_get(out, actual.data(), 0, ggml_nbytes(out));
-        if (!run && src_col == 0 && dst_col == 16 && stride == 64 && actual[32] != 6.0f) return false;
+        if (!run && src_col == 0 && dst_col == 16 && stride == 64 && actual[32] != 4.0f) return false;
         if (actual != expected) {
             std::fprintf(stderr, "ACC mismatch at src=%d dst=%d stride=%d width=%d run=%d\n",
                          src_col, dst_col, stride, width, run);

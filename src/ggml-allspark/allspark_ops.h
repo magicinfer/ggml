@@ -95,7 +95,8 @@ bool ggml_allspark_gelu_quick(ggml_backend_allspark_context & ctx, ggml_tensor *
 /**
  * @brief Checks F32 accumulation into a strided subview.
  *
- * Target rows must be disjoint. Reads may depend on earlier writes.
+ * Target rows must be disjoint. Overlapping patches are read from
+ * their original contents before target updates.
  *
  * @param dst The accumulation node and its two inputs.
  * @return True when the ACLIB descriptors are representable.
@@ -103,7 +104,7 @@ bool ggml_allspark_gelu_quick(ggml_backend_allspark_context & ctx, ggml_tensor *
 bool ggml_allspark_supports_acc(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues dependent ACC segments in CPU traversal order.
+ * @brief Enqueues ACC with a stream-ordered patch snapshot if needed.
  *
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported ACC node.
@@ -328,7 +329,7 @@ bool ggml_allspark_mul_mat(ggml_backend_allspark_context & ctx, ggml_tensor * ds
 bool ggml_allspark_supports_cpy(const ggml_tensor * dst);
 
 /**
- * @brief Copies into the destination view in logical row order.
+ * @brief Copies into the destination view, staging overlapping reads.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported copy node.
  * @return True if all copy operations were submitted.
@@ -562,7 +563,7 @@ bool ggml_allspark_ssm_conv(ggml_backend_allspark_context & ctx, ggml_tensor * d
 bool ggml_allspark_supports_set(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues SET in row order, splitting dependent copies.
+ * @brief Enqueues SET using row copies and a snapshot for aliased input.
  *
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The supported SET node.
@@ -846,9 +847,9 @@ bool ggml_allspark_l2_norm(ggml_backend_allspark_context & ctx, ggml_tensor * ds
  * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.
  *
  * Q8_0, Q4_0 and Q4_1 require a same-shape F32 right input and a separate
- * dense F32, F16 or BF16 output. For floating-point inputs an exact alias of src0
- * with disjoint src1 storage uses the explicit in-place operator.
- * The binary wrapper stages all other output overlaps before submission.
+ * dense F32, F16 or BF16 output. Floating-point ADD can update src0 in
+ * place when src1 is the same view or disjoint. The binary wrapper
+ * snapshots a partially overlapping src1 before submission.
  *
  * @param ctx The backend context owning the stream and temporary memory pool.
  * @param dst The ADD destination tensor with its two sources.
@@ -1028,23 +1029,22 @@ bool ggml_allspark_binary_packed(ggml_backend_allspark_context & ctx, ggml_tenso
         const ggml_allspark_binary_plan & plan, decltype(&ggml_allspark_add) submit);
 
 /**
- * @brief Submits in-place arithmetic in dependency order on the device stream.
+ * @brief Gathers an operand into dense storage before overlapping writes.
  *
- * @param ctx Backend context owning the stream and temporary pool.
- * @param dst Writable view, also used as the left operand.
- * @param src Right operand, possibly repeated or strided.
- * @param submit Binary kernel for a single independent segment.
- * @return True if all segments were submitted.
+ * @param ctx Backend context owning the stream and pool.
+ * @param input Local descriptor updated with the packed data and strides.
+ * @param snapshot Storage retained through the last use of the operand.
+ * @return True after all reads have been queued.
  */
-bool ggml_allspark_ordered_binary(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
-        const ggml_tensor * src, decltype(&ggml_allspark_add) submit);
+bool ggml_allspark_snapshot_operand(ggml_backend_allspark_context & ctx, ggml_tensor & input,
+        ggml_allspark_pool_alloc & snapshot);
 
 /**
  * @brief Prepares the operand layouts and submits a binary element-wise node.
  *
- * Validate device storage before redirecting writes. Overlaps that cannot
- * use an in-place operator use a stream-ordered temporary output. Copying
- * the full span in both directions preserves gaps in strided outputs.
+ * Snapshot a partially aliased right operand before an in-place update.
+ * Other overlapping outputs use temporary storage to preserve both inputs
+ * and the gaps in strided destinations.
  *
  * @tparam binary_op The submission function for the dispatched operation.
  * @param ctx The backend context owning the execution stream.
@@ -1069,19 +1069,25 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
             return false;
         }
     }
-    const bool overlaps_src1 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2],
-                                                           dst->src[1]->data, plan.span_bytes[1]);
-    const bool same_src1 = dst->data == dst->src[1]->data && ggml_are_same_layout(dst, dst->src[1]);
-    const bool same_src0 = dst->data == dst->src[0]->data && ggml_are_same_layout(dst, dst->src[0]);
-    // Only explicit in-place operations expose earlier writes to the RHS.
-    if (dst->view_src && same_src0 && overlaps_src1 && !same_src1 && dst->type == dst->src[1]->type &&
-        dst->nb[0] == plan.element_sizes[2]) {
-        return ggml_allspark_ordered_binary(ctx, dst, dst->src[1], binary_op);
-    }
     if (plan.pack[2]) {
         return ggml_allspark_binary_packed(ctx, dst, plan, binary_op);
     }
-    const bool inplace = same_src0 && (!overlaps_src1 || (dst->op != GGML_OP_ADD && same_src1));
+    const bool overlaps_src1 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2],
+                                                           dst->src[1]->data, plan.span_bytes[1]);
+    const bool same_src1 = dst->data == dst->src[1]->data && ggml_are_same_layout(dst, dst->src[1]);
+    const bool inplace = dst->data == dst->src[0]->data && ggml_are_same_layout(dst, dst->src[0]);
+    if (inplace && overlaps_src1 && !same_src1) {
+        ggml_allspark_pool_alloc snapshot(ctx);
+        ggml_tensor rhs = *dst->src[1];
+        ggml_tensor result = *dst;
+        result.src[1] = &rhs;
+        if (!ggml_allspark_snapshot_operand(ctx, rhs, snapshot) ||
+            !ggml_allspark_prepare_binary(&result, plan) || !binary_op(ctx, &result, plan)) {
+            return false;
+        }
+        snapshot.allow_release();
+        return true;
+    }
     if (!inplace && (overlaps_src1 ||
         ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[0]->data, plan.span_bytes[0]))) {
         ggml_allspark_pool_alloc temporary(ctx);

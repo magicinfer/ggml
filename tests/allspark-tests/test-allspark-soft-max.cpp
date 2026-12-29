@@ -63,7 +63,7 @@ static bool check_case(ggml_backend_t device, ggml_backend_t cpu, bool inplace, 
  * @param cpu Reference backend.
  * @param same Use the logits themselves as the mask.
  * @param shifted Bind a separate result one row after the logits.
- * @return True if all rows match the expected mask read order.
+ * @return True if all rows use the original mask values.
  */
 static bool check_mask_overlap(ggml_backend_t device, ggml_backend_t cpu, bool same, bool shifted = false) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
@@ -84,7 +84,7 @@ static bool check_mask_overlap(ggml_backend_t device, ggml_backend_t cpu, bool s
     for (size_t i = 0; i < input.size(); ++i) input[i] = std::sin(float(i) / 7);
     ggml_backend_tensor_set(base, input.data(), 0, ggml_nbytes(base));
     std::vector<float> expected(512);
-    if (!shifted && !cpu_view_result(cpu, graph, expected)) return false;
+    if (!shifted && !cpu_snapshot_result(cpu, graph, expected)) return false;
     if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
     ggml_backend_tensor_get(base, actual.data(), 0, ggml_nbytes(base));
     for (int col = 0; col < 64; ++col) {
@@ -117,7 +117,7 @@ static bool check_mask_overlap(ggml_backend_t device, ggml_backend_t cpu, bool s
  *
  * @param device AllSpark backend.
  * @param cpu Reference backend.
- * @return True if later heads read the updated first head.
+ * @return True if all heads read the original mask.
  */
 static bool check_repeated_mask(ggml_backend_t device, ggml_backend_t cpu) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
@@ -130,7 +130,7 @@ static bool check_repeated_mask(ggml_backend_t device, ggml_backend_t cpu) {
     std::vector<float> values(ggml_nelements(x)), expected(values.size());
     for (size_t i = 0; i < values.size(); ++i) values[i] = std::sin(float(i) * 0.2f);
     ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
-    if (!cpu_view_result(cpu, graph, expected) ||
+    if (!cpu_snapshot_result(cpu, graph, expected) ||
         ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
     ggml_backend_tensor_get(x, values.data(), 0, ggml_nbytes(x));
     for (size_t i = 0; i < values.size(); ++i) {

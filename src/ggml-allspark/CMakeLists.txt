@@ -126,26 +126,6 @@ ggml_add_backend_library(ggml-allspark
     common.h)
 
 target_compile_features(ggml-allspark PRIVATE cxx_std_17)
-
-# Match the load-before-store width in ggml_vec_add_f32 for overlapping ACC.
-if (ALLSPARK_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
-    if (GGML_NATIVE)
-        include(CheckCXXSourceCompiles)
-        include(CMakePushCheckState)
-        cmake_push_check_state(RESET)
-        set(CMAKE_REQUIRED_FLAGS "-march=native")
-        check_cxx_source_compiles("
-            #ifndef __AVX2__
-            #error No AVX2
-            #endif
-            int main() { return 0; }" GGML_ALLSPARK_NATIVE_AVX2)
-        cmake_pop_check_state()
-    endif()
-    if ((GGML_NATIVE AND GGML_ALLSPARK_NATIVE_AVX2) OR (NOT GGML_NATIVE AND (GGML_AVX2 OR GGML_AVX512)))
-        target_compile_definitions(ggml-allspark PRIVATE GGML_ALLSPARK_ACC_AVX2)
-    endif()
-endif()
-
 target_include_directories(ggml-allspark SYSTEM PRIVATE ${ALLSPARK_INCLUDE_DIRS})
 target_link_libraries(ggml-allspark PRIVATE "${ALLSPARK_ACLIB_LIBRARY}" "${ALLSPARK_RUNTIME_LIBRARY}")
 target_link_options(ggml-allspark PRIVATE "-Wl,-rpath-link,${ALLSPARK_RUNTIME_ROOT}/lib")
