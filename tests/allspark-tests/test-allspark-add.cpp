@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-allspark/allspark_ops.h"
+#include "test-allspark-binary.h"
 
 #include <algorithm>
 #include <array>
@@ -95,6 +96,38 @@ static bool test_overlap(ggml_backend_t backend, size_t count, size_t a_offset, 
     return true;
 }
 
+/**
+ * @brief Checks ADD_CAST type support for equal shapes and row broadcasting.
+ *
+ * @param dev The AllSpark device to query.
+ * @return True if the capability query and execution plan match the expected types.
+ */
+static bool check_add_cast_types(ggml_backend_dev_t dev) {
+    bool ok = true;
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    for (auto left : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        auto * a = ggml_new_tensor_2d(ctx.get(), left, 4, 2);
+        for (auto right : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_I64 }) {
+            for (int rows : { 1, 2 }) {
+                auto * b = ggml_new_tensor_2d(ctx.get(), right, 4, rows);
+                for (auto dst : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+                    auto * node = ggml_add_cast(ctx.get(), a, b, dst);
+                    const bool expected = (right == left && dst == left) ||
+                                          (right == GGML_TYPE_F32 && (dst == left || dst == GGML_TYPE_F32));
+                    ggml_allspark_binary_plan plan;
+                    if (ggml_backend_dev_supports_op(dev, node) != expected ||
+                        ggml_allspark_prepare_binary(node, plan) != expected) {
+                        fprintf(stderr, "ADD_CAST(%s, %s -> %s, rows=%d): expected support=%d\n",
+                                ggml_type_name(left), ggml_type_name(right), ggml_type_name(dst), rows, expected);
+                        ok = false;
+                    }
+                }
+            }
+        }
+    }
+    return ok;
+}
+
 static bool test_invalid_add_operands(ggml_backend_t backend) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * single = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 2);
@@ -104,13 +137,13 @@ static bool test_invalid_add_operands(ggml_backend_t backend) {
     auto * integer_dst = ggml_add(ctx.get(), single, single);
     integer_dst->type = GGML_TYPE_I32;
     auto * half = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 4, 2);
-    auto * mixed = ggml_add(ctx.get(), half, single);
-    mixed->type = GGML_TYPE_BF16;
+    auto * narrow_sum = ggml_add_cast(ctx.get(), half, half, GGML_TYPE_F32);
+    auto * mixed = ggml_add_cast(ctx.get(), half, single, GGML_TYPE_F32);
     ggml_allspark_binary_plan plan;
     using allspark::aclib::DataType;
     if (!ggml_allspark_prepare_binary(mixed, plan) ||
-        plan.dtypes != std::array<DataType, 3>{ DataType::kFloat16, DataType::kFloat32, DataType::kBfloat16 } ||
-        plan.element_sizes != std::array<size_t, 3>{ 2, 4, 2 }) {
+        plan.dtypes != std::array<DataType, 3>{ DataType::kFloat16, DataType::kFloat32, DataType::kFloat32 } ||
+        plan.element_sizes != std::array<size_t, 3>{ 2, 4, 4 }) {
         return false;
     }
 
@@ -119,7 +152,7 @@ static bool test_invalid_add_operands(ggml_backend_t backend) {
         return false;
     }
     auto & backend_ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
-    for (auto * add : { integer_src0, integer_src1, integer_dst }) {
+    for (auto * add : { integer_src0, integer_src1, integer_dst, narrow_sum }) {
         if (ggml_backend_supports_op(backend, add) ||
             ggml_allspark_binary_op<ggml_allspark_add>(backend_ctx, add)) {
             return false;
@@ -507,6 +540,8 @@ int main() {
     auto * dev = ggml_backend_dev_by_name("allspark:0");
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!dev || !cpu_dev) return 1;
+    if (!check_add_cast_types(dev)) return 1;
+    if (!check_binary_types(dev, ggml_add, ggml_add_inplace)) return 1;
     ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
     ggml_backend_ptr cpu(ggml_backend_dev_init(cpu_dev, nullptr));
     if (!backend || !cpu) return 1;

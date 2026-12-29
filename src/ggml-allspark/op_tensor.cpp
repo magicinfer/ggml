@@ -392,6 +392,33 @@ bool ggml_allspark_prepare_mm(const ggml_tensor * dst, ggml_allspark_mm_plan & p
 }
 
 /**
+ * @brief Checks non-quantized binary types before binding ACLIB tensors.
+ *
+ * A wider ADD output alone cannot prevent rounding to the input type.
+ *
+ * @param tensor The binary destination with two valid sources.
+ * @return True if the operand types are supported.
+ */
+static bool ggml_allspark_supports_binary_types(const ggml_tensor * tensor) {
+    const ggml_type src0 = tensor->src[0]->type;
+    const ggml_type src1 = tensor->src[1]->type;
+    if (!ggml_allspark_is_float(src0) || (src1 != src0 && src1 != GGML_TYPE_F32)) {
+        return false;
+    }
+
+    switch (tensor->op) {
+        case GGML_OP_ADD:
+            return tensor->type == src0 || (src1 == GGML_TYPE_F32 && tensor->type == GGML_TYPE_F32);
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+            return tensor->type == src0;
+        default:
+            return false;
+    }
+}
+
+/**
  * @brief Validates binary element-wise metadata and computes the operand byte spans.
  *
  * Checks scalar type mappings and ggml repetition rules, including whether a
@@ -408,17 +435,13 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
     const ggml_tensor * a = tensor->src[0];
     const ggml_tensor * b = tensor->src[1];
     const bool div = tensor->op == GGML_OP_DIV;
-    if (div && (tensor->src[2] || !ggml_allspark_is_float(a->type) || tensor->type != a->type ||
-                (b->type != a->type && b->type != GGML_TYPE_F32))) {
+    if ((div && tensor->src[2]) || !ggml_allspark_supports_binary_types(tensor)) {
         return false;
     }
     const std::array<const ggml_tensor *, 3> tensors = { a, b, tensor };
     for (size_t i = 0; i < tensors.size(); ++i) {
         plan.dtypes[i] = ggml_allspark_dtype(tensors[i]->type);
         if (plan.dtypes[i] == allspark::aclib::DataType::kDefault) {
-            return false;
-        }
-        if (tensor->op == GGML_OP_ADD && !ggml_allspark_is_float(tensors[i]->type)) {
             return false;
         }
         plan.element_sizes[i] = ggml_type_size(tensors[i]->type);

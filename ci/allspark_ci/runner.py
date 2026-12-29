@@ -338,6 +338,8 @@ def test(args):
     try:
         result["cases"] = [dict(case, status="NOT_RUN") for case in plan(args.timeout)]
         if args.target == "infer":
+            from script.infer_device_runtime import runtime_verified
+
             card_config = {}
             if args.card_config and args.card_config.is_file():
                 card_config = json.loads(args.card_config.read_text())
@@ -346,7 +348,7 @@ def test(args):
                 result["card_config"] = card_config
             if args.card_preflight_error:
                 raise RunError(card_config.get("error") or args.card_preflight_error)
-            if card_config.get("verified") is not True or card_config.get("after_mib") != 256:
+            if not runtime_verified(card_config):
                 raise RunError("Infer Test requires Device Runtime preflight from run_infer.sh")
         manifest = verify(args)
         result["payload_sha256"] = manifest["payload_sha256"]
