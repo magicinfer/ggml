@@ -2,6 +2,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "test-allspark-overlap.h"
 
 #include <algorithm>
 #include <cmath>
@@ -123,12 +124,13 @@ static bool check_blocks(ggml_backend_t device, ggml_backend_t cpu, ggml_type ty
  * @brief Checks changed row boundaries, padding and overlapping snapshots.
  *
  * @param device AllSpark backend.
+ * @param cpu Reference backend.
  * @param offset Signed destination displacement in floats.
  * @param padded Use a destination with gaps between rows.
  * @param separate Use independent destination storage.
- * @return True if the entire backing tensor matches the expected snapshot.
+ * @return True if the backing tensor matches the expected copy order.
  */
-static bool check_view(ggml_backend_t device, int offset, bool padded, bool separate = false) {
+static bool check_view(ggml_backend_t device, ggml_backend_t cpu, int offset, bool padded, bool separate = false) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * data = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 32);
     auto * target = separate ? ggml_dup_tensor(ctx.get(), data) : data;
@@ -154,14 +156,43 @@ static bool check_view(ggml_backend_t device, int offset, bool padded, bool sepa
         std::fill(expected.begin(), expected.end(), 0x55555555u);
         ggml_backend_tensor_set(target, expected.data(), 0, ggml_nbytes(target));
     }
-    for (int i = 0; i < 24; ++i) {
-        expected[dst_offset + (padded ? i / 6 * 8 + i % 6 : i)] = input[src_offset + i];
+    if (padded && !separate) {
+        if (!cpu_view_result(cpu, graph, expected)) return false;
+    } else {
+        for (int i = 0; i < 24; ++i) {
+            expected[dst_offset + (padded ? i / 6 * 8 + i % 6 : i)] = input[src_offset + i];
+        }
     }
     if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) {
         return false;
     }
     ggml_backend_tensor_get(target, actual.data(), 0, ggml_nbytes(target));
     return actual == expected;
+}
+
+/**
+ * @brief Checks that a strided copy consumes the preceding row's stores.
+ *
+ * @param device AllSpark backend.
+ * @param cpu Reference backend.
+ * @return True when the copied data and padding match the CPU view.
+ */
+static bool check_row_dependency(ggml_backend_t device, ggml_backend_t cpu) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * base = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 64, 8);
+    auto * src = ggml_view_2d(ctx.get(), base, 32, 7, base->nb[1], 0);
+    auto * dst = ggml_view_2d(ctx.get(), base, 32, 7, base->nb[1], base->nb[1]);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, ggml_cpy(ctx.get(), src, dst));
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
+    if (!buffer) return false;
+    std::vector<float> values(512), expected(512);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = float(i);
+    ggml_backend_tensor_set(base, values.data(), 0, ggml_nbytes(base));
+    if (!cpu_view_result(cpu, graph, expected) ||
+        ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_tensor_get(base, values.data(), 0, ggml_nbytes(base));
+    return values == expected;
 }
 
 /**
@@ -273,9 +304,10 @@ int main() {
     ggml_backend_ptr device(ggml_backend_init_by_name("allspark:0", nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     if (!device || !cpu || !check_empty_state(device.get(), cpu.get()) ||
-        !check_support(device.get()) || !check_view(device.get(), 0, false) ||
-        !check_view(device.get(), 3, false) || !check_view(device.get(), -3, false) ||
-        !check_view(device.get(), 0, true) || !check_view(device.get(), 1, true, true) ||
+        !check_row_dependency(device.get(), cpu.get()) ||
+        !check_support(device.get()) || !check_view(device.get(), cpu.get(), 0, false) ||
+        !check_view(device.get(), cpu.get(), 3, false) || !check_view(device.get(), cpu.get(), -3, false) ||
+        !check_view(device.get(), cpu.get(), 0, true) || !check_view(device.get(), cpu.get(), 1, true, true) ||
         !check_strided_cast(device.get(), false) || !check_strided_cast(device.get(), true)) {
         std::fprintf(stderr, "CPY support, overlap or padding check failed\n");
         return 1;

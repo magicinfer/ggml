@@ -2,6 +2,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "test-allspark-overlap.h"
 
 #include <cmath>
 #include <cstdio>
@@ -125,16 +126,18 @@ static bool check_bound_patch(ggml_backend_t device) {
 }
 
 /**
- * @brief Checks the mixed scheduler and all columns against the original input.
+ * @brief Checks the mixed scheduler and all columns against the CPU graph.
  *
  * @param device AllSpark backend producing the base tensor.
  * @param cpu Fallback backend.
  * @param src_col Patch start in floats.
  * @param dst_col Destination start in floats.
  * @param stride Source row stride in floats.
+ * @param width Number of columns, including any scalar tail.
  * @return True for a single device split with the expected in-place result.
  */
-static bool check_scheduled_span(ggml_backend_t device, ggml_backend_t cpu, int src_col, int dst_col, int stride = 64) {
+static bool check_scheduled_span(ggml_backend_t device, ggml_backend_t cpu, int src_col, int dst_col,
+                                 int stride = 64, int width = 32) {
     ggml_context_ptr inputs(ggml_init({ ggml_tensor_overhead() * 2, nullptr, true }));
     ggml_context_ptr ctx(ggml_init({1024 * 1024, nullptr, true}));
     if (!inputs || !ctx) return false;
@@ -143,7 +146,7 @@ static bool check_scheduled_span(ggml_backend_t device, ggml_backend_t cpu, int 
     ggml_set_input(a);
     ggml_set_input(b);
     auto * x = ggml_add(ctx.get(), a, b);
-    auto * patch = ggml_view_2d(ctx.get(), x, 32, 8, stride * sizeof(float), src_col * sizeof(float));
+    auto * patch = ggml_view_2d(ctx.get(), x, width, 8, stride * sizeof(float), src_col * sizeof(float));
     auto * out = ggml_acc_inplace(ctx.get(), x, patch, x->nb[1], x->nb[2], x->nb[3], dst_col * sizeof(float));
     ggml_set_output(out);
     auto * graph = ggml_new_graph(ctx.get());
@@ -168,17 +171,14 @@ static bool check_scheduled_span(ggml_backend_t device, ggml_backend_t cpu, int 
             for (size_t i = 0; i < values.size(); ++i) values[i] = float(i) / 8;
         }
         ggml_backend_tensor_set(a, values.data(), 0, ggml_nbytes(a));
-        if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) return false;
+        std::vector<float> expected(values.size());
+        if (!cpu_view_result(cpu, graph, expected) ||
+            ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) return false;
         ggml_backend_tensor_get(out, actual.data(), 0, ggml_nbytes(out));
-        auto expected = values;
-        for (float & v : expected) v += 1.0f;
-        for (int row = 0; row < 8; ++row) {
-            for (int col = 0; col < 32; ++col) {
-                expected[row * 64 + dst_col + col] += values[row * stride + src_col + col] + 1.0f;
-            }
-        }
+        if (!run && src_col == 0 && dst_col == 16 && stride == 64 && actual[32] != 6.0f) return false;
         if (actual != expected) {
-            std::fprintf(stderr, "ACC mismatch at src=%d dst=%d stride=%d run=%d\n", src_col, dst_col, stride, run);
+            std::fprintf(stderr, "ACC mismatch at src=%d dst=%d stride=%d width=%d run=%d\n",
+                         src_col, dst_col, stride, width, run);
             return false;
         }
     }
@@ -199,7 +199,9 @@ int main() {
                        check_scheduled_span(device.get(), cpu.get(), 0, 16) &&
                        check_scheduled_span(device.get(), cpu.get(), 16, 0) &&
                        check_scheduled_span(device.get(), cpu.get(), 0, 16, 32) &&
-                       check_scheduled_span(device.get(), cpu.get(), 0, 16, 16);
+                       check_scheduled_span(device.get(), cpu.get(), 0, 16, 16) &&
+                       check_scheduled_span(device.get(), cpu.get(), 0, 1, 64, 19) &&
+                       check_scheduled_span(device.get(), cpu.get(), 0, 9, 64, 31);
     std::printf("ACC scheduled overlapping views: %s\n", spans ? "PASS" : "FAIL");
     const bool bound = check_bound_patch(device.get());
     std::printf("ACC patch bound to output: %s\n", bound ? "PASS" : "FAIL");

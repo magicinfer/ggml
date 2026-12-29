@@ -2,6 +2,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "test-allspark-overlap.h"
 
 #include <cmath>
 #include <cstdio>
@@ -59,11 +60,12 @@ static bool check_case(ggml_backend_t device, ggml_backend_t cpu, bool inplace, 
  * @brief Checks that an output row cannot overwrite a later mask row.
  *
  * @param device AllSpark backend.
+ * @param cpu Reference backend.
  * @param same Use the logits themselves as the mask.
  * @param shifted Bind a separate result one row after the logits.
- * @return True if all rows match softmax of the original values.
+ * @return True if all rows match the expected mask read order.
  */
-static bool check_mask_overlap(ggml_backend_t device, bool same, bool shifted = false) {
+static bool check_mask_overlap(ggml_backend_t device, ggml_backend_t cpu, bool same, bool shifted = false) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     if (!ctx) return false;
     auto * base = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 64, 8);
@@ -81,16 +83,25 @@ static bool check_mask_overlap(ggml_backend_t device, bool same, bool shifted = 
     std::vector<float> input(512), actual(512);
     for (size_t i = 0; i < input.size(); ++i) input[i] = std::sin(float(i) / 7);
     ggml_backend_tensor_set(base, input.data(), 0, ggml_nbytes(base));
+    std::vector<float> expected(512);
+    if (!shifted && !cpu_view_result(cpu, graph, expected)) return false;
     if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
     ggml_backend_tensor_get(base, actual.data(), 0, ggml_nbytes(base));
     for (int col = 0; col < 64; ++col) {
         if (actual[col] != input[col]) return false;
     }
+    if (!shifted) {
+        for (size_t i = 0; i < actual.size(); ++i) {
+            if (!std::isfinite(actual[i]) || std::fabs(actual[i] - expected[i]) > 1e-5f) return false;
+        }
+        return true;
+    }
+    // An allocator alias on a non-view output preserves the input values.
     for (int row = 1; row < 8; ++row) {
         float values[64], sum = 0.0f;
         for (int col = 0; col < 64; ++col) {
-            const int i = (shifted ? row - 1 : row) * 64 + col;
-            values[col] = std::exp(0.5f * input[i] + input[same ? i : (row - 1) * 64 + col]);
+            const int i = (row - 1) * 64 + col;
+            values[col] = std::exp(1.5f * input[i]);
             sum += values[col];
         }
         for (int col = 0; col < 64; ++col) {
@@ -101,12 +112,40 @@ static bool check_mask_overlap(ggml_backend_t device, bool same, bool shifted = 
     return true;
 }
 
+/**
+ * @brief Reuses the first head as a mask with non-power-of-two ALiBi slopes.
+ *
+ * @param device AllSpark backend.
+ * @param cpu Reference backend.
+ * @return True if later heads read the updated first head.
+ */
+static bool check_repeated_mask(ggml_backend_t device, ggml_backend_t cpu) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 32, 4, 3);
+    auto * mask = ggml_view_2d(ctx.get(), x, 32, 4, x->nb[1], 0);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, ggml_soft_max_ext_inplace(ctx.get(), x, mask, 0.5f, 4.0f));
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
+    if (!buffer) return false;
+    std::vector<float> values(ggml_nelements(x)), expected(values.size());
+    for (size_t i = 0; i < values.size(); ++i) values[i] = std::sin(float(i) * 0.2f);
+    ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
+    if (!cpu_view_result(cpu, graph, expected) ||
+        ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_tensor_get(x, values.data(), 0, ggml_nbytes(x));
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (!std::isfinite(values[i]) || std::fabs(values[i] - expected[i]) > 1e-5f) return false;
+    }
+    return true;
+}
+
 int main() {
     ggml_backend_ptr device(ggml_backend_init_by_name("allspark:0", nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     if (!device || !cpu) return 1;
-    if (!check_mask_overlap(device.get(), false) || !check_mask_overlap(device.get(), true) ||
-        !check_mask_overlap(device.get(), true, true)) return 1;
+    if (!check_repeated_mask(device.get(), cpu.get())) return 1;
+    if (!check_mask_overlap(device.get(), cpu.get(), false) || !check_mask_overlap(device.get(), cpu.get(), true) ||
+        !check_mask_overlap(device.get(), cpu.get(), true, true)) return 1;
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 8, 3);
     auto * output = ggml_soft_max(ctx.get(), input);
