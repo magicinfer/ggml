@@ -26,6 +26,14 @@ class InferCardTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.pcie = "/dev/nxc2c_pcie_c1"
+        self.refs = self.root / "refcnt"
+        self.proc = self.root / "proc"
+        self.build = self.root / "build_info.json"
+        for module, name, value in [(host, "NNP_REFCNT", self.refs), (device, "PROC", self.proc),
+                                    (device, "BUILD_INFO", self.build)]:
+            override = patch.object(module, name, value)
+            override.start()
+            self.addCleanup(override.stop)
         self.password = self.root / "infer-device-password"
         self.password.write_text("test-only-secret")
         self.password.chmod(0o600)
@@ -129,10 +137,42 @@ exec "$@"
         self.assertFalse(report["verified"])
         self.assertIn("Permission denied", report["error"])
 
+    def setup_host_driver(self):
+        self.refs.write_text("0\n")
+        self.build.write_text(json.dumps({"branch": "release/everest/idk_linux/1.3.0"}))
+        boot = self.proc / "sys/kernel/random/boot_id"
+        boot.parent.mkdir(parents=True)
+        boot.write_text("test-boot\n")
+        (self.proc / "1").mkdir()
+        (self.proc / "1/comm").write_text("systemd\n")
+
+    def test_host_driver_in_use_or_bad_count_stops_before_ssh(self):
+        for value in ("1", "-1", "", "unknown"):
+            with self.subTest(value=value), patch.object(host, "single_pcie_device", return_value=self.pcie), \
+                    patch.object(subprocess, "run") as run:
+                self.refs.write_text(value)
+                self.run_host("--mode", "apply", status=2)
+                run.assert_not_called()
+                self.assertIn("refcnt", json.loads(self.report.read_text())["error"])
+
+    def test_failed_host_query_never_means_idle(self):
+        for refs, data in [(False, "No running npu_worker process"), (True, "gateway unavailable")]:
+            if refs:
+                self.setup_host_driver()
+            with self.subTest(refs=refs), patch.object(host, "single_pcie_device", return_value=self.pcie), \
+                    patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, data)) as run:
+                self.run_host("--mode", "apply", status=2)
+                self.assertEqual(run.call_count, 1)
+                self.assertFalse(json.loads(self.report.read_text())["verified"])
+
     def run_on_board(self, *options, status=0):
         # Run the Device CLI against a temporary file, never the system configuration.
         def invoke(command, **kwargs):
             if command[0] == "npu-smi":
+                if self.refs.exists():
+                    self.assertEqual(command[1:], ["info", "-t", "boot-id", "-i", "1", "-c", "0", "--json"])
+                    data = {"npu_id": 1, "chip_id": 0, "boot_id": "test-boot"}
+                    return subprocess.CompletedProcess(command, 0, json.dumps(data))
                 self.assertEqual(command[-4:], ["-i", "1", "-c", "0"])
                 return subprocess.CompletedProcess(command, 0, "No running npu_worker process")
             self.assertEqual(command[:4], ["sshpass", "-f", str(self.password), "ssh"])
@@ -151,6 +191,66 @@ exec "$@"
         self.assertNotIn(self.password.read_text(), self.report.read_text())
         return json.loads(self.report.read_text())
 
+    def test_board_workers_block_check_and_apply_before_config(self):
+        self.setup_host_driver()
+        original = self.config.read_bytes()
+        (self.proc / "42").mkdir()
+        for name in ("npu_worker", "infer_service"):
+            (self.proc / "42/comm").write_text(name + "\n")
+            for mode in ("check", "apply"):
+                with self.subTest(mode=mode, name=name):
+                    report = self.run_on_board("--mode", mode, status=2)
+                    self.assertEqual(report["workers"], [{"name": name, "pid": 42}])
+                    self.assertFalse(report["verified"])
+                    self.assertIn("busy", report["error"])
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertFalse(list(self.root.glob("*.bak-*")))
+
+    def test_wrong_board_or_unreadable_process_blocks_apply(self):
+        self.setup_host_driver()
+        original = self.config.read_bytes()
+        boot = self.proc / "sys/kernel/random/boot_id"
+        boot.write_text("different")
+        self.assertIn("SSH target", self.run_on_board("--mode", "apply", status=2)["error"])
+        boot.write_text("test-boot")
+        (self.proc / "42").mkdir()
+        self.assertIn("42/comm", self.run_on_board("--mode", "apply", status=2)["error"])
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_idk13_missing_config_is_explicitly_not_applicable(self):
+        self.setup_host_driver()
+        self.config.unlink()
+        for mode in ("check", "apply"):
+            report = self.run_on_board("--mode", mode)
+            self.assertEqual(report["process_check"], "nnp_host+proc")
+            self.assertEqual(report["workers"], [])
+            self.assertTrue(device.runtime_verified(report))
+            self.assertFalse(report["updated"])
+            self.assertEqual(report["kernel_buffer"], "not_applicable")
+            self.assertNotIn("after_mib", report)
+            self.assertFalse(self.config.exists())
+            self.assertFalse(device.runtime_verified(dict(report, workers=None)))
+            self.assertFalse(device.runtime_verified(dict(report, process_check="npu-smi")))
+            self.assertFalse(device.runtime_verified(dict(report, boot_id="")))
+            self.assertFalse(device.runtime_verified(dict(report, nnp_host_refcnt="1")))
+            self.assertFalse(device.runtime_verified(dict(report, idk_branch="unknown")))
+
+    def test_missing_config_requires_positive_idk_identification(self):
+        self.config.unlink()
+        self.assertFalse(self.run_on_board(status=2)["verified"])
+        self.setup_host_driver()
+        for branch in ("release/everest/idk_linux/1.2.1", "unknown", 13):
+            self.build.write_text(json.dumps({"branch": branch}))
+            self.assertFalse(self.run_on_board("--mode", "apply", status=2)["verified"])
+
+    def test_host_driver_still_validates_existing_config(self):
+        self.setup_host_driver()
+        self.assertEqual(self.run_on_board(status=2)["before_mib"], 128)
+        self.assertEqual(self.run_on_board("--mode", "apply")["after_mib"], 256)
+        self.config.write_text("broken")
+        self.assertFalse(self.run_on_board("--mode", "apply", status=2)["verified"])
+        self.assertEqual(self.config.read_text(), "broken")
+
     def test_check_never_updates_and_respects_profile_selection(self):
         original = self.config.read_bytes()
         report = self.run_on_board("--mode", "check", status=2)
@@ -165,6 +265,7 @@ exec "$@"
         original = self.config.read_bytes()
         report = self.run_on_board("--mode", "apply")
         self.assertEqual(report["transport"], "ssh")
+        self.assertEqual(report["process_check"], "npu-smi")
         self.assertEqual(report["changed_profiles"], ["default"])
         self.assertEqual(Path(report["backup"]).read_bytes(), original)
         self.assertTrue(report["updated"])

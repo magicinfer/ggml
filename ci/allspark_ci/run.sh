@@ -205,6 +205,12 @@ build_payload() (
         mkdir -p "$stage/runtime/lib"
         cp -L "$sdk/lib/"{libruntime,libinference_api}.so "$stage/runtime/lib/"
         if [[ "$target" == infer ]]; then
+            # The PCIe Runtime loads its GX815P kernels relative to libruntime.so.
+            mkdir -p "$stage/runtime/lib/n93p"
+            for name in runtime_identity.o task_profiling_timestamp.o sw_profiling_empty_kernel.o; do
+                [[ -s "$sdk/lib/n93p/$name" ]] || fail "missing or empty Runtime kernel: $name"
+                cp -L "$sdk/lib/n93p/$name" "$stage/runtime/lib/n93p/"
+            done
             # The Host supplies PCIe. Some IDK installations lack the other user-space dependencies.
             for dir in "$sdk"/3rdparty/*/lib; do
                 [[ -d "$dir" ]] || continue

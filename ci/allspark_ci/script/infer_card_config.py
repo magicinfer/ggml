@@ -11,7 +11,10 @@ import sys
 from pathlib import Path
 
 from infer_card_discovery import single_pcie_device
-from infer_device_runtime import KERNEL_BUFFER_MIB
+from infer_device_runtime import KERNEL_BUFFER_MIB, runtime_verified
+
+
+NNP_REFCNT = Path("/sys/module/nnp_host/refcnt")
 
 
 def device_ssh():
@@ -35,16 +38,44 @@ def device_ssh():
     ]
 
 
-def preflight(args, report, ssh):
+def check_card(report, log):
     card = str(report["card"])
-    status = subprocess.run(["npu-smi", "info", "-t", "process", "-i", card, "-c", "0"],
+    # IDK 1.3 moves the driver to the Host. NSMI 2.0 cannot list workers there.
+    try:
+        refs = NNP_REFCNT.read_text().strip()
+    except FileNotFoundError:
+        status = subprocess.run(["npu-smi", "info", "-t", "process", "-i", card, "-c", "0"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+        log.write_text(status.stdout)
+        if status.returncode or "No running npu_worker process" not in status.stdout.splitlines():
+            raise ValueError(f"card {card}/chip 0 is busy or unavailable; see card-before.log")
+        report["process_check"] = "npu-smi"
+        return
+
+    report.update(process_check="nnp_host+proc", nnp_host_refcnt=refs)
+    log.write_text(f"nnp_host refcnt: {refs}\n")
+    if refs != "0":
+        raise ValueError(f"card {card} is busy or unavailable: nnp_host refcnt={refs}")
+    status = subprocess.run(["npu-smi", "info", "-t", "boot-id", "-i", card, "-c", "0", "--json"],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
-    args.report.with_name("card-before.log").write_text(status.stdout)
-    if status.returncode or "No running npu_worker process" not in status.stdout:
-        raise ValueError(f"card {card}/chip 0 is busy or unavailable; see card-before.log")
+    with log.open("a") as stream:
+        stream.write(status.stdout)
+    if status.returncode:
+        raise ValueError(f"cannot identify card {card}/chip 0; see card-before.log")
+    info = json.loads(status.stdout)
+    if (not isinstance(info, dict) or info.get("npu_id") != int(card) or info.get("chip_id") != 0
+            or not isinstance(info.get("boot_id"), str) or not info["boot_id"].strip()):
+        raise ValueError("invalid npu-smi boot ID response")
+    report["boot_id"] = info["boot_id"]
+
+
+def preflight(args, report, ssh):
+    check_card(report, args.report.with_name("card-before.log"))
 
     # sshpass reads its own file, leaving stdin available for the board script.
     command = ["python3", "-"]
+    if "boot_id" in report:
+        command.append("--boot-id=" + report["boot_id"])
     if report["mode"] == "apply":
         command.append("--apply")
     else:
@@ -61,8 +92,8 @@ def preflight(args, report, ssh):
     if not isinstance(device, dict):
         raise ValueError("invalid Device Runtime response")
     report.update(device)
-    if response.returncode or device.get("verified") is not True or device.get("after_mib") != KERNEL_BUFFER_MIB:
-        raise ValueError(device.get("error") or "Device Runtime readback did not confirm a 256 MiB Kernel Buffer")
+    if response.returncode or not runtime_verified(report):
+        raise ValueError(device.get("error") or "Device Runtime verification failed")
 
 
 def main():
