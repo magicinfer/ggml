@@ -112,7 +112,15 @@ static bool check_index_guards(ggml_backend_t device, ggml_type update_type, ggm
     if (!buffer) return false;
 
     std::vector<float> values(ggml_nelements(update));
-    for (size_t i = 0; i < values.size(); ++i) values[i] = float(i + 1);
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (target_type == GGML_TYPE_Q4_0) {
+            // A peak of 8 gives an exact scale of -1, so fused and separate multiply-adds agree.
+            // The remaining values distinguish rows even when indices repeat.
+            values[i] = i % 32 == 0 ? 8.0f : float(i % 15) - 7.0f;
+        } else {
+            values[i] = float(i + 1);
+        }
+    }
     const auto encode = [](ggml_type type, const std::vector<float> & data) {
         std::vector<uint8_t> bytes(ggml_row_size(type, data.size()));
         if (type == GGML_TYPE_F32) {
