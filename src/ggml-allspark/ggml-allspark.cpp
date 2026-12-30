@@ -133,6 +133,12 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_WIN_UNPART:
+            return ggml_allspark_win_unpart(ctx, dst);
+        case GGML_OP_RWKV_WKV7:
+            return ggml_allspark_rwkv_wkv7(ctx, dst);
+        case GGML_OP_GATED_LINEAR_ATTN:
+            return ggml_allspark_gated_linear_attn(ctx, dst);
         case GGML_OP_TIMESTEP_EMBEDDING:
             return ggml_allspark_timestep_embedding(ctx, dst);
         case GGML_OP_COUNT_EQUAL:
@@ -145,6 +151,16 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_im2col_3d(ctx, dst);
         case GGML_OP_DSV4_HC_PRE:
             return ggml_allspark_dsv4_hc_pre(ctx, dst);
+        case GGML_OP_DSV4_HC_COMB:
+            return ggml_allspark_dsv4_hc_comb(ctx, dst);
+        case GGML_OP_RWKV_WKV6:
+            return ggml_allspark_rwkv_wkv6(ctx, dst);
+        case GGML_OP_TOP_K_MASK:
+            return ggml_allspark_top_k_mask(ctx, dst);
+        case GGML_OP_SSM_SCAN:
+            return ggml_allspark_ssm_scan(ctx, dst);
+        case GGML_OP_GET_REL_POS:
+            return ggml_allspark_get_rel_pos(ctx, dst);
         case GGML_OP_DSV4_HC_POST:
             return ggml_allspark_dsv4_hc_post(ctx, dst);
         case GGML_OP_ACC:
@@ -226,6 +242,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_log(ctx, dst);
         case GGML_OP_REPEAT:
             return ggml_allspark_repeat(ctx, dst);
+        case GGML_OP_REPEAT_BACK:
+            return ggml_allspark_repeat_back(ctx, dst);
         case GGML_OP_SUM:
             return ggml_allspark_sum(ctx, dst);
         case GGML_OP_PAD:
@@ -240,6 +258,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_argsort(ctx, dst);
         case GGML_OP_POOL_1D:
             return ggml_allspark_pool_1d(ctx, dst);
+        case GGML_OP_COL2IM_1D:
+            return ggml_allspark_col2im_1d(ctx, dst);
         case GGML_OP_POOL_2D:
             return ggml_allspark_pool_2d(ctx, dst);
         case GGML_OP_UPSCALE:
@@ -349,7 +369,9 @@ static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backe
         }
         const bool recoverable = node->op == GGML_OP_ACC || node->op == GGML_OP_SOFT_MAX ||
             node->op == GGML_OP_ADD || node->op == GGML_OP_SUB || node->op == GGML_OP_MUL ||
-            node->op == GGML_OP_DIV || node->op == GGML_OP_SET || node->op == GGML_OP_CPY;
+            node->op == GGML_OP_DIV || node->op == GGML_OP_SET || node->op == GGML_OP_CPY ||
+            node->op == GGML_OP_COL2IM_1D || node->op == GGML_OP_REPEAT_BACK ||
+            node->op == GGML_OP_ADD_REL_POS || node->op == GGML_OP_IM2COL_3D || node->op == GGML_OP_WIN_PART;
         try {
             const bool ok = ggml_allspark_compute_forward(ctx, node);
             if (!ok) {
@@ -1285,6 +1307,12 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
+        case GGML_OP_WIN_UNPART:
+            return ggml_allspark_supports_win_unpart(op);
+        case GGML_OP_RWKV_WKV7:
+            return ggml_allspark_supports_rwkv_wkv7(op);
+        case GGML_OP_GATED_LINEAR_ATTN:
+            return ggml_allspark_supports_gated_linear_attn(op);
         case GGML_OP_TIMESTEP_EMBEDDING:
             return ggml_allspark_supports_timestep_embedding(op);
         case GGML_OP_COUNT_EQUAL:
@@ -1297,6 +1325,16 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_im2col_3d(op);
         case GGML_OP_DSV4_HC_PRE:
             return ggml_allspark_supports_dsv4_hc_pre(op);
+        case GGML_OP_DSV4_HC_COMB:
+            return ggml_allspark_supports_dsv4_hc_comb(op);
+        case GGML_OP_RWKV_WKV6:
+            return ggml_allspark_supports_rwkv_wkv6(op);
+        case GGML_OP_TOP_K_MASK:
+            return ggml_allspark_supports_top_k_mask(op);
+        case GGML_OP_SSM_SCAN:
+            return ggml_allspark_supports_ssm_scan(op);
+        case GGML_OP_GET_REL_POS:
+            return ggml_allspark_supports_get_rel_pos(op);
         case GGML_OP_DSV4_HC_POST:
             return ggml_allspark_supports_dsv4_hc_post(op);
         case GGML_OP_ACC:
@@ -1372,6 +1410,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_REPEAT:
             return ggml_allspark_supports_repeat(op);
+        case GGML_OP_REPEAT_BACK:
+            return ggml_allspark_supports_repeat_back(op);
         case GGML_OP_SUM:
             return ggml_allspark_supports_sum(op);
         case GGML_OP_PAD:
@@ -1386,6 +1426,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_argsort(op);
         case GGML_OP_POOL_1D:
             return ggml_allspark_supports_pool_1d(op);
+        case GGML_OP_COL2IM_1D:
+            return ggml_allspark_supports_col2im_1d(op);
         case GGML_OP_POOL_2D:
             return ggml_allspark_supports_pool_2d(op);
         case GGML_OP_UPSCALE:
