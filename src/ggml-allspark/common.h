@@ -214,6 +214,7 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::TimestepEmbeddingOp>, std::unique_ptr<allspark::aclib::CountEqualOp>,
                  std::unique_ptr<allspark::aclib::RwkvWkv7Op>, std::unique_ptr<allspark::aclib::GatedLinearAttnOp>,
                  std::unique_ptr<allspark::aclib::AddIdOp>, std::unique_ptr<allspark::aclib::Im2colOp>,
+                 std::unique_ptr<allspark::aclib::Im2col3dOp>,
                  std::unique_ptr<allspark::aclib::Dsv4HcPreGatedOp>, std::unique_ptr<allspark::aclib::Dsv4HcPostOp>,
                  std::unique_ptr<allspark::aclib::Dsv4HcCombOp>,
                  std::unique_ptr<allspark::aclib::RwkvWkv6Op>,
@@ -231,6 +232,7 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::ConcatOp>, std::unique_ptr<allspark::aclib::TopkOp>,
                  std::unique_ptr<allspark::aclib::ArgsortOp>,
                  std::unique_ptr<allspark::aclib::InterpolateOp>, std::unique_ptr<allspark::aclib::IndexSelectOp>,
+                 std::unique_ptr<allspark::aclib::WinPartOp>,
                  std::unique_ptr<allspark::aclib::CastOp>, std::unique_ptr<allspark::aclib::ScatterOp_>,
                  std::unique_ptr<allspark::aclib::DequantizeOp>, std::unique_ptr<allspark::aclib::QuantizeOp>,
                  std::unique_ptr<allspark::aclib::GatherOp>, std::unique_ptr<allspark::aclib::MaxOp>,
@@ -261,6 +263,7 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::FusedRecurrentGatedDeltaRuleOp>,
                  std::unique_ptr<allspark::aclib::MulOp_>,
                  std::unique_ptr<allspark::aclib::FmaOp>, std::unique_ptr<allspark::aclib::FmaOp_>,
+                 std::unique_ptr<allspark::aclib::AddRelPosOp>,
                  std::unique_ptr<allspark::aclib::XieluOp>> op;
 };
 

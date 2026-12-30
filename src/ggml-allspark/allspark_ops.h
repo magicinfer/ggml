@@ -180,6 +180,23 @@ bool ggml_allspark_supports_xielu(const ggml_tensor * dst);
 bool ggml_allspark_xielu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Checks dense F32 bias tensors and exact in-place destination views.
+ *
+ * @param dst Addition node and its inputs.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_add_rel_pos(const ggml_tensor * dst);
+
+/**
+ * @brief Adds relative positions after preserving any overlapping bias data.
+ *
+ * @param ctx Backend context retaining descriptors and scratch until completion.
+ * @param dst Supported addition node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_add_rel_pos(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks ADD_ID types, shapes and row strides.
  * @param dst Indexed addition node and its inputs.
  * @return True if the ACLIB descriptors are representable.
@@ -193,6 +210,23 @@ bool ggml_allspark_supports_add_id(const ggml_tensor * dst);
  * @return True if submission succeeds.
  */
 bool ggml_allspark_add_id(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks strided 3D window inputs and a dense F16 or F32 output.
+ *
+ * @param dst Window extraction node and its inputs.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_im2col_3d(const ggml_tensor * dst);
+
+/**
+ * @brief Extracts 3D windows using kernel dimensions and F32 input values.
+ *
+ * @param ctx Backend context retaining descriptors and scratch until completion.
+ * @param dst Supported extraction node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_im2col_3d(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks IM2COL types, contiguous layouts and attributes.
@@ -559,6 +593,23 @@ bool ggml_allspark_supports_pool_2d(const ggml_tensor * dst);
  * @return True when the operation is submitted successfully.
  */
 bool ggml_allspark_pool_2d(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks dense F32 windows and the padded output byte limit.
+ *
+ * @param dst Window partition node and its input.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_win_part(const ggml_tensor * dst);
+
+/**
+ * @brief Partitions a dense image with canonical ACLIB strides.
+ *
+ * @param ctx Backend context retaining descriptors until completion.
+ * @param dst Supported window partition node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_win_part(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks a resampling node for representable ACLIB metadata.
