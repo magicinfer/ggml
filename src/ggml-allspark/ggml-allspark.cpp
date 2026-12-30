@@ -135,6 +135,10 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
     switch (dst->op) {
         case GGML_OP_WIN_UNPART:
             return ggml_allspark_win_unpart(ctx, dst);
+        case GGML_OP_RWKV_WKV7:
+            return ggml_allspark_rwkv_wkv7(ctx, dst);
+        case GGML_OP_GATED_LINEAR_ATTN:
+            return ggml_allspark_gated_linear_attn(ctx, dst);
         case GGML_OP_TIMESTEP_EMBEDDING:
             return ggml_allspark_timestep_embedding(ctx, dst);
         case GGML_OP_COUNT_EQUAL:
@@ -1283,6 +1287,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     switch (op->op) {
         case GGML_OP_WIN_UNPART:
             return ggml_allspark_supports_win_unpart(op);
+        case GGML_OP_RWKV_WKV7:
+            return ggml_allspark_supports_rwkv_wkv7(op);
+        case GGML_OP_GATED_LINEAR_ATTN:
+            return ggml_allspark_supports_gated_linear_attn(op);
         case GGML_OP_TIMESTEP_EMBEDDING:
             return ggml_allspark_supports_timestep_embedding(op);
         case GGML_OP_COUNT_EQUAL:
