@@ -143,6 +143,16 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_im2col(ctx, dst);
         case GGML_OP_DSV4_HC_PRE:
             return ggml_allspark_dsv4_hc_pre(ctx, dst);
+        case GGML_OP_DSV4_HC_COMB:
+            return ggml_allspark_dsv4_hc_comb(ctx, dst);
+        case GGML_OP_GET_REL_POS:
+            return ggml_allspark_get_rel_pos(ctx, dst);
+        case GGML_OP_RWKV_WKV6:
+            return ggml_allspark_rwkv_wkv6(ctx, dst);
+        case GGML_OP_SSM_SCAN:
+            return ggml_allspark_ssm_scan(ctx, dst);
+        case GGML_OP_TOP_K_MASK:
+            return ggml_allspark_top_k_mask(ctx, dst);
         case GGML_OP_DSV4_HC_POST:
             return ggml_allspark_dsv4_hc_post(ctx, dst);
         case GGML_OP_ACC:
@@ -1289,6 +1299,16 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_im2col(op);
         case GGML_OP_DSV4_HC_PRE:
             return ggml_allspark_supports_dsv4_hc_pre(op);
+        case GGML_OP_DSV4_HC_COMB:
+            return ggml_allspark_supports_dsv4_hc_comb(op);
+        case GGML_OP_GET_REL_POS:
+            return ggml_allspark_supports_get_rel_pos(op);
+        case GGML_OP_RWKV_WKV6:
+            return ggml_allspark_supports_rwkv_wkv6(op);
+        case GGML_OP_SSM_SCAN:
+            return ggml_allspark_supports_ssm_scan(op);
+        case GGML_OP_TOP_K_MASK:
+            return ggml_allspark_supports_top_k_mask(op);
         case GGML_OP_DSV4_HC_POST:
             return ggml_allspark_supports_dsv4_hc_post(op);
         case GGML_OP_ACC:
