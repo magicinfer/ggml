@@ -141,6 +141,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_add_id(ctx, dst);
         case GGML_OP_IM2COL:
             return ggml_allspark_im2col(ctx, dst);
+        case GGML_OP_IM2COL_3D:
+            return ggml_allspark_im2col_3d(ctx, dst);
         case GGML_OP_DSV4_HC_PRE:
             return ggml_allspark_dsv4_hc_pre(ctx, dst);
         case GGML_OP_DSV4_HC_POST:
@@ -155,6 +157,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_roll(ctx, dst);
         case GGML_OP_ROPE:
             return ggml_allspark_rope(ctx, dst);
+        case GGML_OP_WIN_PART:
+            return ggml_allspark_win_part(ctx, dst);
         case GGML_OP_CUMSUM:
             return ggml_allspark_cumsum(ctx, dst);
         case GGML_OP_SOFT_MAX:
@@ -208,6 +212,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_cpy(ctx, dst);
         case GGML_OP_ADD:
             return ggml_allspark_binary_op<ggml_allspark_add>(ctx, dst);
+        case GGML_OP_ADD_REL_POS:
+            return ggml_allspark_add_rel_pos(ctx, dst);
         case GGML_OP_MUL:
             return ggml_allspark_binary_op<ggml_allspark_mul>(ctx, dst);
         case GGML_OP_SUB:
@@ -1287,6 +1293,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_add_id(op);
         case GGML_OP_IM2COL:
             return ggml_allspark_supports_im2col(op);
+        case GGML_OP_IM2COL_3D:
+            return ggml_allspark_supports_im2col_3d(op);
         case GGML_OP_DSV4_HC_PRE:
             return ggml_allspark_supports_dsv4_hc_pre(op);
         case GGML_OP_DSV4_HC_POST:
@@ -1303,6 +1311,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_mean(op);
         case GGML_OP_ROPE:
             return ggml_allspark_supports_rope(op);
+        case GGML_OP_WIN_PART:
+            return ggml_allspark_supports_win_part(op);
         case GGML_OP_CUMSUM:
             return ggml_allspark_supports_cumsum(op);
         case GGML_OP_SOFT_MAX:
@@ -1461,6 +1471,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             ggml_allspark_unary_plan plan;
             return ggml_allspark_prepare_unary(op, plan);
         }
+        case GGML_OP_ADD_REL_POS:
+            return ggml_allspark_supports_add_rel_pos(op);
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:

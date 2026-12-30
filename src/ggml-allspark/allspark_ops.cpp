@@ -157,6 +157,78 @@ bool ggml_allspark_count_equal(ggml_backend_allspark_context & ctx, ggml_tensor 
 }
 
 /**
+ * @brief Checks relative-position addition metadata.
+ * @param dst Addition node and its inputs.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_add_rel_pos(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1] || !dst->src[2]) return false;
+    const auto * input = dst->src[0];
+    const auto * width = dst->src[1];
+    const auto * height = dst->src[2];
+    for (const auto * tensor : {dst, input, width, height}) {
+        if (tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor)) return false;
+        for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+            if (tensor->ne[axis] < 0 || tensor->nb[axis] % sizeof(float) ||
+                tensor->nb[axis] / sizeof(float) > INT64_MAX) return false;
+        }
+    }
+    const int inplace = ggml_get_op_params_i32(dst, 0);
+    if ((inplace != 0 && inplace != 1) || !ggml_are_same_shape(dst, input) ||
+        !ggml_are_same_shape(width, height)) return false;
+    return (__int128) width->ne[0] * width->ne[0] == input->ne[0] &&
+        (__int128) width->ne[1] * width->ne[2] == input->ne[1] && width->ne[3] == input->ne[2];
+}
+
+/**
+ * @brief Enqueues relative-position addition.
+ * @param ctx Backend context retaining descriptors and scratch until completion.
+ * @param dst Supported addition node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_add_rel_pos(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_add_rel_pos(dst)) return false;
+    if (ggml_is_empty(dst)) return true;
+    const bool inplace = ggml_get_op_params_i32(dst, 0) != 0;
+    ggml_allspark_pool_alloc temporary(ctx), width_snapshot(ctx), height_snapshot(ctx);
+    ggml_tensor output = *dst;
+    ggml_tensor width = *dst->src[1];
+    ggml_tensor height = *dst->src[2];
+    if (inplace) {
+        if (!ggml_allspark_exact_alias(dst, dst->src[0])) return false;
+        width.data = ggml_allspark_read_input(ctx, &width, dst, width_snapshot);
+        height.data = ggml_allspark_read_input(ctx, &height, dst, height_snapshot);
+        if (!width.data || !height.data) return false;
+    } else {
+        size_t bytes;
+        if (!ggml_allspark_nbytes(dst, bytes)) return false;
+        for (int index = 0; index < 3; ++index) {
+            size_t span;
+            if (!ggml_allspark_nbytes(dst->src[index], span)) return false;
+            if (ggml_allspark_ranges_overlap(dst->data, bytes, dst->src[index]->data, span)) {
+                if (!temporary.alloc(bytes, GGML_ALLSPARK_ALIGNMENT)) return false;
+                temporary.defer_release();
+                output.data = temporary.data();
+                break;
+            }
+        }
+    }
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(dst->src[0], 4), ggml_allspark_bind_ranked(&width, 4),
+                       ggml_allspark_bind_ranked(&height, 4)};
+    pending->outputs = {ggml_allspark_bind_ranked(&output, 4)};
+    pending->op = std::make_unique<allspark::aclib::AddRelPosOp>(pending->inputs, pending->outputs,
+        allspark::aclib::AddRelPosAttrs(inplace), ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    if (temporary.data() && !ggml_allspark_check(ctx.memcpy_async(dst->data, temporary.data(), ggml_nbytes(dst),
+            rtMemcpyDeviceToDevice, ctx.stream), "ADD_REL_POS copyback", ctx.device)) return false;
+    temporary.allow_release();
+    width_snapshot.allow_release();
+    height_snapshot.allow_release();
+    return true;
+}
+
+/**
  * @brief Checks ADD_ID types, shapes and row strides.
  * @param dst Indexed addition node and its inputs.
  * @return True if the ACLIB descriptors are representable.
@@ -206,6 +278,83 @@ bool ggml_allspark_add_id(ggml_backend_allspark_context & ctx, ggml_tensor * dst
     if (temporary.data() && !ggml_allspark_check(ctx.memcpy_async(dst->data, temporary.data(), bytes,
             rtMemcpyDeviceToDevice, ctx.stream), "ADD_ID copyback", ctx.device)) return false;
     temporary.allow_release();
+    return true;
+}
+
+/**
+ * @brief Checks three-dimensional window extraction metadata.
+ * @param dst Window extraction node and its inputs.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_im2col_3d(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1]) return false;
+    const auto * kernel = dst->src[0];
+    const auto * input = dst->src[1];
+    if ((kernel->type != GGML_TYPE_F16 && kernel->type != GGML_TYPE_F32 && kernel->type != GGML_TYPE_BF16) ||
+        input->type != GGML_TYPE_F32 || (dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_F32) ||
+        !ggml_allspark_descriptor_supported(kernel) || !ggml_allspark_descriptor_supported(input) ||
+        !ggml_allspark_descriptor_supported(dst) || !ggml_is_contiguous(dst)) return false;
+    const int64_t channels = ggml_get_op_params_i32(dst, 9);
+    if (channels <= 0 || input->ne[3] % channels) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (kernel->nb[axis] == 0 || input->nb[axis] == 0) return false;
+    }
+    __int128 width = channels;
+    __int128 output_depth = input->ne[3] / channels;
+    for (int axis = 0; axis < 3; ++axis) {
+        const int64_t stride = ggml_get_op_params_i32(dst, axis);
+        const int64_t padding = ggml_get_op_params_i32(dst, axis + 3);
+        const int64_t dilation = ggml_get_op_params_i32(dst, axis + 6);
+        if (stride <= 0 || padding < 0 || dilation <= 0) return false;
+        const __int128 length = ((__int128) input->ne[axis] + 2 * padding -
+                                 (__int128) dilation * (kernel->ne[axis] - 1) - 1) / stride + 1;
+        if (length <= 0 || length > INT64_MAX) return false;
+        if (axis < 2 && length != dst->ne[axis + 1]) return false;
+        if (axis == 2) output_depth *= length;
+        width *= kernel->ne[axis];
+        if (width > INT64_MAX || output_depth > INT64_MAX) return false;
+    }
+    return width == dst->ne[0] && output_depth == dst->ne[3];
+}
+
+/**
+ * @brief Enqueues three-dimensional window extraction.
+ * @param ctx Backend context retaining descriptors and scratch until completion.
+ * @param dst Supported extraction node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_im2col_3d(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_im2col_3d(dst)) return false;
+    using namespace allspark::aclib;
+    ggml_allspark_pool_alloc kernel_storage(ctx), kernel_snapshot(ctx), input_snapshot(ctx);
+    ggml_tensor kernel = *dst->src[0];
+    if (kernel.type == GGML_TYPE_BF16) {
+        const size_t bytes = ggml_nelements(&kernel) * sizeof(ggml_fp16_t);
+        if (!kernel_storage.alloc(bytes, GGML_ALLSPARK_ALIGNMENT)) return false;
+        kernel_storage.defer_release();
+        kernel.type = GGML_TYPE_F16;
+        kernel.data = kernel_storage.data();
+        kernel.nb[0] = sizeof(ggml_fp16_t);
+        for (int axis = 1; axis < GGML_MAX_DIMS; ++axis) kernel.nb[axis] = kernel.nb[axis - 1] * kernel.ne[axis - 1];
+    } else {
+        kernel.data = ggml_allspark_read_input(ctx, &kernel, dst, kernel_snapshot);
+        if (!kernel.data) return false;
+    }
+    ggml_tensor input = *dst->src[1];
+    input.data = ggml_allspark_read_input(ctx, &input, dst, input_snapshot);
+    if (!input.data) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(&kernel, 4), ggml_allspark_bind_ranked(&input, 4)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 4)};
+    Im2col3dAttrs attrs(ggml_get_op_params_i32(dst, 9), ggml_get_op_params_i32(dst, 0),
+        ggml_get_op_params_i32(dst, 1), ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 3),
+        ggml_get_op_params_i32(dst, 4), ggml_get_op_params_i32(dst, 5), ggml_get_op_params_i32(dst, 6),
+        ggml_get_op_params_i32(dst, 7), ggml_get_op_params_i32(dst, 8));
+    pending->op = std::make_unique<Im2col3dOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    kernel_storage.allow_release();
+    kernel_snapshot.allow_release();
+    input_snapshot.allow_release();
     return true;
 }
 
@@ -1173,6 +1322,54 @@ static bool ggml_allspark_glu_submit(ggml_backend_allspark_context & ctx, ggml_t
             }
         }
     }
+    return true;
+}
+
+/**
+ * @brief Checks window partition metadata against ACLIB restrictions.
+ * @param dst Window partition node and its input.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_win_part(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0]) return false;
+    const auto * src = dst->src[0];
+    const int64_t window = ggml_get_op_params_i32(dst, 2);
+    if (src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || window <= 0 ||
+        !ggml_allspark_descriptor_supported(src) || !ggml_allspark_descriptor_supported(dst) ||
+        src->ne[3] != 1) return false;
+    for (const auto * tensor : {src, dst}) {
+        size_t stride = sizeof(float);
+        for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+            if (tensor->nb[axis] != stride || (size_t) tensor->ne[axis] > SIZE_MAX / stride) return false;
+            stride *= tensor->ne[axis];
+        }
+    }
+    const int64_t columns = 1 + (src->ne[1] - 1) / window;
+    const int64_t rows = 1 + (src->ne[2] - 1) / window;
+    return columns == ggml_get_op_params_i32(dst, 0) && rows == ggml_get_op_params_i32(dst, 1) &&
+        columns <= INT64_MAX / rows && dst->ne[0] == src->ne[0] && dst->ne[1] == window &&
+        dst->ne[2] == window && dst->ne[3] == columns * rows;
+}
+
+/**
+ * @brief Enqueues window partitioning.
+ * @param ctx Backend context retaining descriptors until completion.
+ * @param dst Supported window partition node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_win_part(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_win_part(dst)) return false;
+    ggml_allspark_pool_alloc snapshot(ctx);
+    ggml_tensor input = *dst->src[0];
+    input.data = ggml_allspark_read_input(ctx, &input, dst, snapshot);
+    if (!input.data) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(&input, 4)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 4)};
+    pending->op = std::make_unique<allspark::aclib::WinPartOp>(pending->inputs, pending->outputs,
+        allspark::aclib::WinPartAttrs(ggml_get_op_params_i32(dst, 2)), ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    snapshot.allow_release();
     return true;
 }
 
