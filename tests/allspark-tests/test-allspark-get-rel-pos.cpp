@@ -43,5 +43,6 @@ static bool check_get_rel_pos(const test_backends & backends, int width, int dim
 int main() {
     test_backends backends;
     return backends.device && backends.cpu && check_get_rel_pos(backends, 1, 1) &&
-           check_get_rel_pos(backends, 3, 7) && check_get_rel_pos(backends, 1, 7, true) ? 0 : 1;
+           check_get_rel_pos(backends, 3, 7) && check_get_rel_pos(backends, 14, 64) &&
+           check_get_rel_pos(backends, 1, 7, true) ? 0 : 1;
 }
