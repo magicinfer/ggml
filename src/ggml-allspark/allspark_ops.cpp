@@ -3587,12 +3587,12 @@ static bool ggml_allspark_encode_rows(ggml_backend_allspark_context & ctx, const
 
     const auto normalized = matrix(f32, second.data(), blocks, 32);
     if (!ggml_allspark_quant_stage<DivTrueOp>(ctx, dst, { one, d }, { tmp }, DivTrueAttrs{}) ||
-        !ggml_allspark_quant_stage<NanToNumOp>(ctx, dst, { tmp }, { extreme }, NanToNumAttrs{ 0., 0., 0. }) ||
-        !ggml_allspark_quant_stage<MulOp>(ctx, dst, { x, extreme }, { normalized }, MulAttrs{})) return false;
+        !ggml_allspark_quant_stage<NanToNumOp>(ctx, dst, { tmp }, { extreme }, NanToNumAttrs{ 0., 0., 0. })) return false;
 
     std::shared_ptr<Tensor> codes, packed;
     if (q4) {
-        if (!ggml_allspark_quant_stage<AddOp>(ctx, dst, { normalized, scalar(&constants->q4_bias) }, { magnitude }, AddAttrs{}) ||
+        // Round only once before flooring the biased Q4_0 codes.
+        if (!ggml_allspark_quant_stage<FmaOp>(ctx, dst, { x, extreme, scalar(&constants->q4_bias) }, { magnitude }, FmaAttrs{}) ||
             !ggml_allspark_quant_stage<FloorOp>(ctx, dst, { magnitude }, { normalized }, FloorAttrs{})) return false;
         // Pack positions j and j + 16 as the low and high nibble of byte j.
         ggml_allspark_tensor_layout pairs, payload;
@@ -3605,6 +3605,7 @@ static bool ggml_allspark_encode_rows(ggml_backend_allspark_context & ctx, const
         codes = ggml_allspark_bind_aclib_tensor(f32, second.data(), pairs);
         packed = ggml_allspark_bind_aclib_tensor(DataType::kUint4_x2, first.data(), payload);
     } else {
+        if (!ggml_allspark_quant_stage<MulOp>(ctx, dst, { x, extreme }, { normalized }, MulAttrs{})) return false;
         // Half-integers have a clear low bit. Setting it moves ties away from zero
         // without moving the adjacent smaller magnitude across the boundary.
         const auto bits = matrix(DataType::kInt32, second.data(), blocks, 32);
