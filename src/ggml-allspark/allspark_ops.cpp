@@ -897,6 +897,76 @@ bool ggml_allspark_gelu_quick(ggml_backend_allspark_context & ctx, ggml_tensor *
 }
 
 /**
+ * @brief Checks dense matrices and the cropped overlap-add length.
+ *
+ * @param dst Restoration node with stride, channels and padding in that order.
+ * @return True for aligned, bounded F32, F16 or BF16 storage.
+ */
+bool ggml_allspark_supports_col2im_1d(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0]) {
+        return false;
+    }
+    const auto * src = dst->src[0];
+    const int64_t stride = ggml_get_op_params_i32(dst, 0);
+    const int64_t channels = ggml_get_op_params_i32(dst, 1);
+    const int64_t padding = ggml_get_op_params_i32(dst, 2);
+    size_t span;
+    if ((src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16 && src->type != GGML_TYPE_BF16) ||
+        dst->type != src->type || !ggml_is_matrix(src) || !ggml_is_matrix(dst) ||
+        !ggml_allspark_storage_layout(src, false, span) || !ggml_allspark_storage_layout(dst, true, span) ||
+        !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || stride <= 0 || channels <= 0 || padding < 0 ||
+        src->ne[0] % channels || dst->ne[1] != channels) {
+        return false;
+    }
+    const __int128_t length = __int128_t(src->ne[1] - 1) * stride + src->ne[0] / channels - 2 * padding;
+    return length == dst->ne[0];
+}
+
+/**
+ * @brief Binds a dense matrix with canonical strides even on singleton axes.
+ *
+ * @param tensor Validated matrix with ggml byte strides.
+ * @param data First element of the matrix or its overlap snapshot.
+ * @return A non-owning ACLIB descriptor with strides in elements.
+ */
+static std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_col2im_1d(
+        const ggml_tensor * tensor, void * data) {
+    ggml_allspark_tensor_layout layout;
+    layout.append(tensor->ne[1], tensor->ne[0]);
+    layout.append(tensor->ne[0], 1);
+    return ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(tensor->type), data, layout);
+}
+
+/**
+ * @brief Submits overlap-add after preserving any aliased input.
+ *
+ * @param ctx Backend context retaining the operator until completion.
+ * @param dst Preallocated output matrix.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_col2im_1d(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_col2im_1d(dst)) {
+        return false;
+    }
+    ggml_allspark_pool_alloc snapshot(ctx);
+    void * input = ggml_allspark_read_input(ctx, dst->src[0], dst, snapshot);
+    if (!input) {
+        return false;
+    }
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_col2im_1d(dst->src[0], input)};
+    pending->outputs = {ggml_allspark_bind_col2im_1d(dst, dst->data)};
+    allspark::aclib::Col2im1dAttrs attrs(ggml_get_op_params_i32(dst, 1), ggml_get_op_params_i32(dst, 0),
+                                         ggml_get_op_params_i32(dst, 2));
+    pending->op = std::make_unique<allspark::aclib::Col2im1dOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) {
+        return false;
+    }
+    snapshot.allow_release();
+    return true;
+}
+
+/**
  * @brief Checks POOL_1D metadata for ACLIB submission.
  * @param dst Pooling node and input.
  * @return True when the descriptors and parameters are representable.
@@ -5057,6 +5127,89 @@ bool ggml_allspark_log(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
         return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
     }
     return ggml_allspark_unary_op<allspark::aclib::LogOp>(ctx, dst, plan, allspark::aclib::LogAttrs{});
+}
+
+/**
+ * @brief Checks the four-axis shape and storage limits of RepeatBackOp.
+ *
+ * Empty tensors need no storage, but ACLIB still multiplies all nonzero
+ * dimensions. For nonempty views even unused byte strides must fit int64_t.
+ *
+ * @param tensor Input or destination descriptor.
+ * @param write Whether the descriptor is a writable output.
+ * @return True if the shape and byte range are representable.
+ */
+static bool ggml_allspark_repeat_back_layout(const ggml_tensor * tensor, bool write) {
+    if (tensor->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const bool empty = ggml_is_empty(tensor);
+    int64_t product = 1;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        const int64_t extent = tensor->ne[axis];
+        if (extent < 0 || tensor->nb[axis] % sizeof(float) || (!empty && tensor->nb[axis] > INT64_MAX)) {
+            return false;
+        }
+        if (empty && extent != 0) {
+            if (extent > INT64_MAX / product) {
+                return false;
+            }
+            product *= extent;
+        }
+    }
+    if (tensor->ne[2] && tensor->ne[3] > 32768 / tensor->ne[2]) {
+        return false;
+    }
+    size_t span;
+    return empty || ggml_allspark_storage_layout(tensor, write, span);
+}
+
+/**
+ * @brief Checks periodic reduction from a strided input to a dense output.
+ *
+ * @param dst Reduction node and its source.
+ * @return True if all axes and storage ranges satisfy RepeatBackOp.
+ */
+bool ggml_allspark_supports_repeat_back(const ggml_tensor * dst) {
+    return dst && dst->src[0] && ggml_allspark_repeat_back_layout(dst->src[0], false) &&
+           ggml_allspark_repeat_back_layout(dst, true) && ggml_is_contiguous(dst) &&
+           ggml_can_repeat(dst, dst->src[0]);
+}
+
+/**
+ * @brief Enqueues a reduction or writes positive zeros for an empty sum.
+ *
+ * @param ctx Backend context retaining the operator until completion.
+ * @param dst Preallocated destination with the target shape.
+ * @return True if the operation was queued or the output is empty.
+ */
+bool ggml_allspark_repeat_back(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_repeat_back(dst)) {
+        return false;
+    }
+    if (ggml_is_empty(dst)) {
+        return true;
+    }
+    if (ggml_is_empty(dst->src[0])) {
+        return dst->data && ggml_allspark_check(rtMemsetAsync(dst->data, 0, ggml_nbytes(dst), ctx.stream),
+                                                "REPEAT_BACK empty sum", ctx.device);
+    }
+    ggml_allspark_pool_alloc snapshot(ctx);
+    ggml_tensor input = *dst->src[0];
+    input.data = ggml_allspark_read_input(ctx, &input, dst, snapshot);
+    if (!input.data) {
+        return false;
+    }
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(&input, 4)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 4)};
+    pending->op = std::make_unique<allspark::aclib::RepeatBackOp>(pending->inputs, pending->outputs,
+        allspark::aclib::RepeatBackAttrs{}, ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) {
+        return false;
+    }
+    snapshot.allow_release();
+    return true;
 }
 
 /**

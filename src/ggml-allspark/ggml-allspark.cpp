@@ -236,6 +236,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_log(ctx, dst);
         case GGML_OP_REPEAT:
             return ggml_allspark_repeat(ctx, dst);
+        case GGML_OP_REPEAT_BACK:
+            return ggml_allspark_repeat_back(ctx, dst);
         case GGML_OP_SUM:
             return ggml_allspark_sum(ctx, dst);
         case GGML_OP_PAD:
@@ -250,6 +252,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_argsort(ctx, dst);
         case GGML_OP_POOL_1D:
             return ggml_allspark_pool_1d(ctx, dst);
+        case GGML_OP_COL2IM_1D:
+            return ggml_allspark_col2im_1d(ctx, dst);
         case GGML_OP_POOL_2D:
             return ggml_allspark_pool_2d(ctx, dst);
         case GGML_OP_UPSCALE:
@@ -359,7 +363,8 @@ static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backe
         }
         const bool recoverable = node->op == GGML_OP_ACC || node->op == GGML_OP_SOFT_MAX ||
             node->op == GGML_OP_ADD || node->op == GGML_OP_SUB || node->op == GGML_OP_MUL ||
-            node->op == GGML_OP_DIV || node->op == GGML_OP_SET || node->op == GGML_OP_CPY;
+            node->op == GGML_OP_DIV || node->op == GGML_OP_SET || node->op == GGML_OP_CPY ||
+            node->op == GGML_OP_COL2IM_1D || node->op == GGML_OP_REPEAT_BACK;
         try {
             const bool ok = ggml_allspark_compute_forward(ctx, node);
             if (!ok) {
@@ -1394,6 +1399,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_REPEAT:
             return ggml_allspark_supports_repeat(op);
+        case GGML_OP_REPEAT_BACK:
+            return ggml_allspark_supports_repeat_back(op);
         case GGML_OP_SUM:
             return ggml_allspark_supports_sum(op);
         case GGML_OP_PAD:
@@ -1408,6 +1415,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_argsort(op);
         case GGML_OP_POOL_1D:
             return ggml_allspark_supports_pool_1d(op);
+        case GGML_OP_COL2IM_1D:
+            return ggml_allspark_supports_col2im_1d(op);
         case GGML_OP_POOL_2D:
             return ggml_allspark_supports_pool_2d(op);
         case GGML_OP_UPSCALE:
