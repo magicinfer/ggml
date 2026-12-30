@@ -4,6 +4,7 @@
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -93,6 +94,34 @@ static bool check_bf16_updates(ggml_backend_t device, ggml_backend_t cpu, ggml_t
     return norm > 0 && error / norm <= 1e-7;
 }
 
+/**
+ * @brief Encodes Q4_0 index guard data with a single rounding before truncation.
+ *
+ * Host compilers may leave the multiply and add in from_float_ref unfused.
+ * Use explicit FMA so the expected bytes do not depend on compiler flags.
+ *
+ * @param data Complete blocks of 32 input values.
+ * @param dst Output storage for the packed blocks.
+ */
+static void encode_q4_0_fma(const std::vector<float> & data, uint8_t * dst) {
+    for (size_t i = 0; i < data.size(); i += 32) {
+        const float * x = data.data() + i;
+        float peak = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            if (std::fabs(x[j]) > std::fabs(peak)) peak = x[j];
+        }
+        const float d = peak / -8.0f;
+        const float inv = d ? 1.0f / d : 0.0f;
+        const ggml_fp16_t scale = ggml_fp32_to_fp16(d);
+        std::memcpy(dst, &scale, sizeof(scale));
+        dst += sizeof(scale);
+        const auto code = [inv](float v) { return std::min(15, int(std::fma(v, inv, 8.5f))); };
+        for (int j = 0; j < 16; ++j) {
+            *dst++ = uint8_t(code(x[j]) | (code(x[j + 16]) << 4));
+        }
+    }
+}
+
 // The second index plane has a non-adjacent duplicate. Both planes repeat across batches.
 template <typename T>
 static bool check_index_guards(ggml_backend_t device, ggml_type update_type, ggml_type target_type) {
@@ -117,6 +146,8 @@ static bool check_index_guards(ggml_backend_t device, ggml_type update_type, ggm
         std::vector<uint8_t> bytes(ggml_row_size(type, data.size()));
         if (type == GGML_TYPE_F32) {
             std::memcpy(bytes.data(), data.data(), bytes.size());
+        } else if (type == GGML_TYPE_Q4_0) {
+            encode_q4_0_fma(data, bytes.data());
         } else {
             ggml_get_type_traits(type)->from_float_ref(data.data(), bytes.data(), data.size());
         }
@@ -147,7 +178,15 @@ static bool check_index_guards(ggml_backend_t device, ggml_type update_type, ggm
     }
     if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
     ggml_backend_tensor_get(result, actual.data(), 0, actual.size());
-    return actual == encode(target_type, expected);
+    const auto reference = encode(target_type, expected);
+    for (size_t i = 0; i < actual.size(); ++i) {
+        if (actual[i] != reference[i]) {
+            std::fprintf(stderr, "SET_ROWS %s indices %s byte %zu: expected %02x, got %02x\n",
+                         ggml_type_name(target_type), ggml_type_name(index_type), i, reference[i], actual[i]);
+            return false;
+        }
+    }
+    return true;
 }
 
 /**

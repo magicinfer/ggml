@@ -133,6 +133,10 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_TIMESTEP_EMBEDDING:
+            return ggml_allspark_timestep_embedding(ctx, dst);
+        case GGML_OP_COUNT_EQUAL:
+            return ggml_allspark_count_equal(ctx, dst);
         case GGML_OP_ADD_ID:
             return ggml_allspark_add_id(ctx, dst);
         case GGML_OP_IM2COL:
@@ -1275,6 +1279,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
+        case GGML_OP_TIMESTEP_EMBEDDING:
+            return ggml_allspark_supports_timestep_embedding(op);
+        case GGML_OP_COUNT_EQUAL:
+            return ggml_allspark_supports_count_equal(op);
         case GGML_OP_ADD_ID:
             return ggml_allspark_supports_add_id(op);
         case GGML_OP_IM2COL:

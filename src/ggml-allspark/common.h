@@ -209,6 +209,7 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::LogOp>, std::unique_ptr<allspark::aclib::LogOp_>,
                  std::unique_ptr<allspark::aclib::CosOp>, std::unique_ptr<allspark::aclib::CosOp_>,
                  std::unique_ptr<allspark::aclib::GeluQuickOp>, std::unique_ptr<allspark::aclib::GeluQuickOp_>,
+                 std::unique_ptr<allspark::aclib::TimestepEmbeddingOp>, std::unique_ptr<allspark::aclib::CountEqualOp>,
                  std::unique_ptr<allspark::aclib::AddIdOp>, std::unique_ptr<allspark::aclib::Im2colOp>,
                  std::unique_ptr<allspark::aclib::Dsv4HcPreGatedOp>, std::unique_ptr<allspark::aclib::Dsv4HcPostOp>,
                  std::unique_ptr<allspark::aclib::ZerosOp>, std::unique_ptr<allspark::aclib::PadOp>,
@@ -250,7 +251,8 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::RegluOp>, std::unique_ptr<allspark::aclib::GegluOp>,
                  std::unique_ptr<allspark::aclib::GegluErfOp>, std::unique_ptr<allspark::aclib::GegluQuickOp>,
                  std::unique_ptr<allspark::aclib::FusedRecurrentGatedDeltaRuleOp>,
-                 std::unique_ptr<allspark::aclib::MulOp_>, std::unique_ptr<allspark::aclib::FmaOp_>,
+                 std::unique_ptr<allspark::aclib::MulOp_>,
+                 std::unique_ptr<allspark::aclib::FmaOp>, std::unique_ptr<allspark::aclib::FmaOp_>,
                  std::unique_ptr<allspark::aclib::XieluOp>> op;
 };
 

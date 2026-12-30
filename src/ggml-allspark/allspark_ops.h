@@ -3,6 +3,36 @@
 #include "common.h"
 
 /**
+ * @brief Checks timestep embedding metadata against ACLIB restrictions.
+ * @param dst Timestep embedding node.
+ * @return True when descriptors and attributes are supported.
+ */
+bool ggml_allspark_supports_timestep_embedding(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues timestep embedding on the backend stream.
+ * @param ctx Backend context retaining descriptors until completion.
+ * @param dst Supported timestep embedding node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_timestep_embedding(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks equality reduction metadata against ACLIB restrictions.
+ * @param dst Equality reduction node.
+ * @return True when descriptors and attributes are supported.
+ */
+bool ggml_allspark_supports_count_equal(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues equality reduction on the backend stream.
+ * @param ctx Backend context retaining descriptors until completion.
+ * @param dst Supported equality reduction node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_count_equal(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks XIELU metadata and recoverable raw attributes.
  * @param dst XIELU output and input metadata.
  * @return True when the node can be submitted.
