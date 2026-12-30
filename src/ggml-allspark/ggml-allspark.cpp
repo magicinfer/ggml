@@ -133,6 +133,8 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_WIN_UNPART:
+            return ggml_allspark_win_unpart(ctx, dst);
         case GGML_OP_RWKV_WKV7:
             return ggml_allspark_rwkv_wkv7(ctx, dst);
         case GGML_OP_GATED_LINEAR_ATTN:
@@ -1283,6 +1285,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
+        case GGML_OP_WIN_UNPART:
+            return ggml_allspark_supports_win_unpart(op);
         case GGML_OP_RWKV_WKV7:
             return ggml_allspark_supports_rwkv_wkv7(op);
         case GGML_OP_GATED_LINEAR_ATTN:

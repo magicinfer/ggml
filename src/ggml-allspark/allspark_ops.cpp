@@ -72,6 +72,80 @@ static std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_ranked(const 
 }
 
 /**
+ * @brief Validates the window grid including partial right and bottom tiles.
+ *
+ * @param dst Window reconstruction node.
+ * @return True for dense FP32 tensors with exactly one image's windows.
+ */
+bool ggml_allspark_supports_win_unpart(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0]) {
+        return false;
+    }
+    const ggml_tensor * src = dst->src[0];
+    const int64_t width = dst->ne[1];
+    const int64_t height = dst->ne[2];
+    const int64_t window = ggml_get_op_params_i32(dst, 0);
+    size_t span;
+    if (window <= 0 || width <= 0 || width > INT32_MAX || height <= 0 || height > INT32_MAX ||
+        src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || dst->ne[3] != 1 ||
+        src->ne[0] != dst->ne[0] || src->ne[1] != window || src->ne[2] != window ||
+        !ggml_allspark_storage_layout(src, false, span) || !ggml_allspark_storage_layout(dst, true, span) ||
+        !ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    return src->ne[3] == ((width - 1) / window + 1) * ((height - 1) / window + 1);
+}
+
+/**
+ * @brief Binds [N, w, w, C] windows and a rank-three [H, W, C] image.
+ *
+ * @param ctx Backend owning the stream and any input snapshot.
+ * @param dst Preallocated image with the requested crop dimensions.
+ * @return True if the reconstruction was queued successfully.
+ */
+bool ggml_allspark_win_unpart(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_pool_alloc snapshot(ctx);
+    ggml_tensor src = *dst->src[0];
+    src.data = ggml_allspark_read_input(ctx, &src, dst, snapshot);
+    if (!src.data) {
+        return false;
+    }
+
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(&src, 4)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 3)};
+    pending->op = std::make_unique<allspark::aclib::WinUnpartOp>(pending->inputs, pending->outputs,
+        allspark::aclib::WinUnpartAttrs(dst->ne[1], dst->ne[2], ggml_get_op_params_i32(dst, 0)), ctx.aclib);
+    const bool ok = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (ok) {
+        snapshot.allow_release();
+    }
+    return ok;
+}
+
+/**
+ * @brief Binds a contiguous F32 vector or state with canonical ACLIB strides.
+ *
+ * ggml ignores strides on singleton axes, but ACLIB checks every axis.
+ * Use the logical dimensions without changing the view or copying its data.
+ *
+ * @param src Validated recurrent input in ggml axis order.
+ * @param data First element of the input or its overlap snapshot.
+ * @param rank Three for token vectors, two for the initial state.
+ * @return A non-owning descriptor with strides in elements.
+ */
+static std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_recurrent_input(
+        const ggml_tensor * src, void * data, int rank) {
+    ggml_allspark_tensor_layout layout;
+    if (rank == 3) {
+        layout.append(src->ne[2], src->ne[0] * src->ne[1]);
+    }
+    layout.append(src->ne[1], src->ne[0]);
+    layout.append(src->ne[0], 1);
+    return ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, data, layout);
+}
+
+/**
  * @brief Checks WKV7 F32 contiguous shapes against ACLIB restrictions.
  * @param dst WKV7 node and its inputs.
  * @return True if the node can be submitted.
@@ -109,10 +183,12 @@ bool ggml_allspark_rwkv_wkv7(ggml_backend_allspark_context & ctx, ggml_tensor * 
     auto pending = std::make_unique<ggml_allspark_inflight_op>();
     for (int index = 0; index < 7; ++index) {
         snapshots.emplace_back(std::make_unique<ggml_allspark_pool_alloc>(ctx));
-        ggml_tensor input = *dst->src[index];
-        input.data = ggml_allspark_read_input(ctx, &input, dst, *snapshots.back());
-        if (!input.data) return false;
-        pending->inputs.push_back(ggml_allspark_bind_ranked(&input, index == 6 ? 2 : 3));
+        const ggml_tensor * input = dst->src[index];
+        void * data = ggml_allspark_read_input(ctx, input, dst, *snapshots.back());
+        if (!data) {
+            return false;
+        }
+        pending->inputs.push_back(ggml_allspark_bind_recurrent_input(input, data, index == 6 ? 2 : 3));
     }
     pending->outputs = {ggml_allspark_bind_ranked(dst, 2)};
     pending->op = std::make_unique<allspark::aclib::RwkvWkv7Op>(pending->inputs, pending->outputs,
@@ -160,10 +236,12 @@ bool ggml_allspark_gated_linear_attn(ggml_backend_allspark_context & ctx, ggml_t
     auto pending = std::make_unique<ggml_allspark_inflight_op>();
     for (int index = 0; index < 5; ++index) {
         snapshots.emplace_back(std::make_unique<ggml_allspark_pool_alloc>(ctx));
-        ggml_tensor input = *dst->src[index];
-        input.data = ggml_allspark_read_input(ctx, &input, dst, *snapshots.back());
-        if (!input.data) return false;
-        pending->inputs.push_back(ggml_allspark_bind_ranked(&input, index == 4 ? 2 : 3));
+        const ggml_tensor * input = dst->src[index];
+        void * data = ggml_allspark_read_input(ctx, input, dst, *snapshots.back());
+        if (!data) {
+            return false;
+        }
+        pending->inputs.push_back(ggml_allspark_bind_recurrent_input(input, data, index == 4 ? 2 : 3));
     }
     pending->outputs = {ggml_allspark_bind_ranked(dst, 2)};
     pending->op = std::make_unique<allspark::aclib::GatedLinearAttnOp>(pending->inputs, pending->outputs,

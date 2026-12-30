@@ -209,6 +209,7 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::LogOp>, std::unique_ptr<allspark::aclib::LogOp_>,
                  std::unique_ptr<allspark::aclib::CosOp>, std::unique_ptr<allspark::aclib::CosOp_>,
                  std::unique_ptr<allspark::aclib::GeluQuickOp>, std::unique_ptr<allspark::aclib::GeluQuickOp_>,
+                 std::unique_ptr<allspark::aclib::WinUnpartOp>,
                  std::unique_ptr<allspark::aclib::TimestepEmbeddingOp>, std::unique_ptr<allspark::aclib::CountEqualOp>,
                  std::unique_ptr<allspark::aclib::RwkvWkv7Op>, std::unique_ptr<allspark::aclib::GatedLinearAttnOp>,
                  std::unique_ptr<allspark::aclib::AddIdOp>, std::unique_ptr<allspark::aclib::Im2colOp>,

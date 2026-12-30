@@ -3,6 +3,23 @@
 #include "common.h"
 
 /**
+ * @brief Checks the dense FP32 windows and cropped output of WIN_UNPART.
+ *
+ * @param dst Window reconstruction node.
+ * @return True if ACLIB can reconstruct the requested image.
+ */
+bool ggml_allspark_supports_win_unpart(const ggml_tensor * dst);
+
+/**
+ * @brief Submits window reconstruction to the AllSpark stream.
+ *
+ * @param ctx Backend retaining the operator until stream completion.
+ * @param dst Supported WIN_UNPART node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_win_unpart(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks WKV7 F32 contiguous shapes against ACLIB restrictions.
  * @param dst WKV7 node and its inputs.
  * @return True if the node can be submitted.
