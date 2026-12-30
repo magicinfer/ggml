@@ -3,7 +3,55 @@
 #include "common.h"
 
 /**
+ * @brief Checks the dense FP32 windows and cropped output of WIN_UNPART.
+ *
+ * @param dst Window reconstruction node.
+ * @return True if ACLIB can reconstruct the requested image.
+ */
+bool ggml_allspark_supports_win_unpart(const ggml_tensor * dst);
+
+/**
+ * @brief Submits window reconstruction to the AllSpark stream.
+ *
+ * @param ctx Backend retaining the operator until stream completion.
+ * @param dst Supported WIN_UNPART node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_win_unpart(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks WKV7 F32 contiguous shapes against ACLIB restrictions.
+ * @param dst WKV7 node and its inputs.
+ * @return True if the node can be submitted.
+ */
+bool ggml_allspark_supports_rwkv_wkv7(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues WKV7 with descriptors retained until stream completion.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported WKV7 node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_rwkv_wkv7(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks gated linear attention F32 shapes and scale.
+ * @param dst Gated linear attention node and its inputs.
+ * @return True if the node can be submitted.
+ */
+bool ggml_allspark_supports_gated_linear_attn(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues gated linear attention until stream completion.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported gated linear attention node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_gated_linear_attn(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks TOP_K_MASK types, shapes and representable strides.
+ *
  * @param dst Mask node and its optional inputs.
  * @return True if ACLIB can represent the node.
  */
@@ -11,6 +59,7 @@ bool ggml_allspark_supports_top_k_mask(const ggml_tensor * dst);
 
 /**
  * @brief Enqueues TOP_K_MASK including optional and empty inputs.
+ *
  * @param ctx Backend context retaining execution resources until completion.
  * @param dst Supported mask node.
  * @return True if submission succeeds.
@@ -18,22 +67,8 @@ bool ggml_allspark_supports_top_k_mask(const ggml_tensor * dst);
 bool ggml_allspark_top_k_mask(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks SSM_SCAN types, dimensions, strides and attributes.
- * @param dst Scan node and its inputs.
- * @return True if the ACLIB descriptors are supported.
- */
-bool ggml_allspark_supports_ssm_scan(const ggml_tensor * dst);
-
-/**
- * @brief Enqueues SSM_SCAN using the backend stream and workspace pool.
- * @param ctx Backend context retaining execution resources until completion.
- * @param dst Supported scan node.
- * @return True if submission succeeds.
- */
-bool ggml_allspark_ssm_scan(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
-
-/**
- * @brief Checks RWKV_WKV6 shapes, types and continuous layouts.
+ * @brief Checks RWKV_WKV6 shapes and contiguous F32 layouts.
+ *
  * @param dst Recurrent state node.
  * @return True if the ACLIB descriptors are supported.
  */
@@ -41,6 +76,7 @@ bool ggml_allspark_supports_rwkv_wkv6(const ggml_tensor * dst);
 
 /**
  * @brief Enqueues RWKV_WKV6 and retains its resources until completion.
+ *
  * @param ctx Backend context owning the stream and pool.
  * @param dst Supported recurrent state node.
  * @return True if submission succeeds.
@@ -48,22 +84,8 @@ bool ggml_allspark_supports_rwkv_wkv6(const ggml_tensor * dst);
 bool ggml_allspark_rwkv_wkv6(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks GET_REL_POS types, shape and continuous layouts.
- * @param dst Relative position lookup node.
- * @return True if the ACLIB descriptors are supported.
- */
-bool ggml_allspark_supports_get_rel_pos(const ggml_tensor * dst);
-
-/**
- * @brief Enqueues GET_REL_POS without calling its unimplemented Infer.
- * @param ctx Backend context retaining execution resources until completion.
- * @param dst Supported relative position lookup node.
- * @return True if submission succeeds.
- */
-bool ggml_allspark_get_rel_pos(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
-
-/**
- * @brief Checks DSV4_HC_COMB metadata against the ACLIB contract.
+ * @brief Checks DSV4_HC_COMB shapes, attributes and 32-bit byte limits.
+ *
  * @param dst Combination node and its inputs.
  * @return True if the descriptors and attributes are supported.
  */
@@ -71,11 +93,46 @@ bool ggml_allspark_supports_dsv4_hc_comb(const ggml_tensor * dst);
 
 /**
  * @brief Enqueues DSV4_HC_COMB with strided read-only inputs.
+ *
  * @param ctx Backend context retaining execution resources until completion.
  * @param dst Supported combination node.
  * @return True if submission succeeds.
  */
 bool ggml_allspark_dsv4_hc_comb(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks SSM_SCAN types, layouts and 32-bit byte limits.
+ *
+ * @param dst Scan node and its inputs.
+ * @return True if the ACLIB descriptors are supported.
+ */
+bool ggml_allspark_supports_ssm_scan(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues SSM_SCAN using the backend stream and workspace pool.
+ *
+ * @param ctx Backend context retaining execution resources until completion.
+ * @param dst Supported scan node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_ssm_scan(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks GET_REL_POS types, shape and contiguous layouts.
+ *
+ * @param dst Relative position lookup node.
+ * @return True if the ACLIB descriptors are supported.
+ */
+bool ggml_allspark_supports_get_rel_pos(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues GET_REL_POS without calling its unimplemented Infer.
+ *
+ * @param ctx Backend context retaining execution resources until completion.
+ * @param dst Supported relative position lookup node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_get_rel_pos(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks timestep embedding metadata against ACLIB restrictions.

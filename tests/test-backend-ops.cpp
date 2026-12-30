@@ -5701,6 +5701,25 @@ struct test_ssm_conv_concat_fusion : public test_case {
     }
 };
 
+// GGML_OP_GET_REL_POS
+struct test_get_rel_pos : public test_case {
+    const int width;
+    const int dim;
+
+    test_get_rel_pos(int width, int dim) : width(width), dim(dim) {}
+
+    double max_nmse_err() override { return 0.0; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(width, dim);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * table = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dim, 2 * width - 1);
+        return ggml_get_rel_pos(ctx, table, width, width);
+    }
+};
+
 // GGML_OP_SSM_SCAN
 // xbc_graph: x, B and C are views of one tensor with rows [xbc_off | x | B | C | pad], as in the Mamba-2 graph.
 // off: s, dt, A and ids start off elements into their tensors.
@@ -13725,6 +13744,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
 
+    test_cases.emplace_back(new test_get_rel_pos(1, 1));
+    test_cases.emplace_back(new test_get_rel_pos(3, 7));
+    test_cases.emplace_back(new test_get_rel_pos(14, 64));
+
+    // Small packed x/B/C views with token padding and sequence-major storage.
+    test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 16, 2, 1, 2, 1, false, 2, false, true, 1, 1, 1));
+    test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 16, 2, 1, 1, 2, false, 1, false, true, 0, 0, 0, true));
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 1, 1)); // Zamba2 decode (single-token, matches real per-token decode workload)
