@@ -382,6 +382,21 @@ bool ggml_allspark_supports_argsort(const ggml_tensor * dst);
 bool ggml_allspark_argsort(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Checks one-dimensional window restoration metadata.
+ * @param dst Restoration node and its source.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_col2im_1d(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues one-dimensional window restoration.
+ * @param ctx Backend context retaining the operator until completion.
+ * @param dst Supported restoration node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_col2im_1d(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks POOL_1D metadata for ACLIB submission.
  * @param dst Pooling node and input.
  * @return True when the descriptors and parameters are representable.
@@ -625,6 +640,21 @@ bool ggml_allspark_concat(ggml_backend_allspark_context & ctx, ggml_tensor * dst
  * @return True if submission succeeded, false otherwise.
  */
 bool ggml_allspark_log(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks repeat-back reduction types, shapes and strides.
+ * @param dst Reduction node and its source.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_repeat_back(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a repeat-back reduction on the backend stream.
+ * @param ctx Backend context retaining the operator until completion.
+ * @param dst Supported reduction node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_repeat_back(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks whether a REPEAT node can be represented by ACLIB.

@@ -371,6 +371,52 @@ bool ggml_allspark_gelu_quick(ggml_backend_allspark_context & ctx, ggml_tensor *
 }
 
 /**
+ * @brief Checks one-dimensional window restoration metadata.
+ * @param dst Restoration node and its source.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_col2im_1d(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0]) return false;
+    const auto * src = dst->src[0];
+    const int64_t stride = ggml_get_op_params_i32(dst, 0);
+    const int64_t channels = ggml_get_op_params_i32(dst, 1);
+    const int64_t padding = ggml_get_op_params_i32(dst, 2);
+    if ((src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16 && src->type != GGML_TYPE_BF16) ||
+        dst->type != src->type || !ggml_allspark_descriptor_supported(src) ||
+        !ggml_allspark_descriptor_supported(dst) || src->ne[2] != 1 || src->ne[3] != 1 ||
+        dst->ne[2] != 1 || dst->ne[3] != 1 || stride <= 0 || channels <= 0 || padding < 0 ||
+        src->ne[0] % channels || dst->ne[1] != channels) return false;
+    const size_t size = ggml_type_size(src->type);
+    if (src->nb[0] != size || src->nb[1] / size != (size_t) src->ne[0] ||
+        dst->nb[0] != size || dst->nb[1] / size != (size_t) dst->ne[0]) return false;
+    const __int128 length = (__int128)(src->ne[1] - 1) * stride + src->ne[0] / channels - 2 * padding;
+    return length > 0 && length == dst->ne[0];
+}
+
+/**
+ * @brief Enqueues one-dimensional window restoration.
+ * @param ctx Backend context retaining the operator until completion.
+ * @param dst Supported restoration node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_col2im_1d(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_col2im_1d(dst)) return false;
+    ggml_allspark_pool_alloc snapshot(ctx);
+    ggml_tensor input = *dst->src[0];
+    input.data = ggml_allspark_read_input(ctx, &input, dst, snapshot);
+    if (!input.data) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(&input, 2)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 2)};
+    allspark::aclib::Col2im1dAttrs attrs(ggml_get_op_params_i32(dst, 1), ggml_get_op_params_i32(dst, 0),
+                                         ggml_get_op_params_i32(dst, 2));
+    pending->op = std::make_unique<allspark::aclib::Col2im1dOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    snapshot.allow_release();
+    return true;
+}
+
+/**
  * @brief Checks POOL_1D metadata for ACLIB submission.
  * @param dst Pooling node and input.
  * @return True when the descriptors and parameters are representable.
@@ -4531,6 +4577,50 @@ bool ggml_allspark_log(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
         return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
     }
     return ggml_allspark_unary_op<allspark::aclib::LogOp>(ctx, dst, plan, allspark::aclib::LogAttrs{});
+}
+
+/**
+ * @brief Checks repeat-back reduction types, shapes and strides.
+ * @param dst Reduction node and its source.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_repeat_back(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != GGML_TYPE_F32 || dst->src[0]->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(dst)) return false;
+    const auto * src = dst->src[0];
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (src->ne[axis] < 0 || dst->ne[axis] < 0 || src->nb[axis] % sizeof(float) ||
+            src->nb[axis] / sizeof(float) > INT64_MAX) return false;
+        if (!ggml_is_empty(dst) && (dst->ne[axis] == 0 || src->ne[axis] % dst->ne[axis])) return false;
+    }
+    if (ggml_is_empty(dst) && !ggml_is_empty(src)) return false;
+    return (src->ne[2] == 0 || src->ne[3] <= 32768 / src->ne[2]) &&
+           (dst->ne[2] == 0 || dst->ne[3] <= 32768 / dst->ne[2]);
+}
+
+/**
+ * @brief Enqueues a repeat-back reduction on the backend stream.
+ * @param ctx Backend context retaining the operator until completion.
+ * @param dst Supported reduction node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_repeat_back(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_repeat_back(dst)) return false;
+    if (ggml_is_empty(dst)) return true;
+    ggml_allspark_pool_alloc snapshot(ctx);
+    ggml_tensor input = *dst->src[0];
+    if (!ggml_is_empty(&input)) {
+        input.data = ggml_allspark_read_input(ctx, &input, dst, snapshot);
+        if (!input.data) return false;
+    }
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(&input, 4)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 4)};
+    pending->op = std::make_unique<allspark::aclib::RepeatBackOp>(pending->inputs, pending->outputs,
+        allspark::aclib::RepeatBackAttrs{}, ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    snapshot.allow_release();
+    return true;
 }
 
 /**
