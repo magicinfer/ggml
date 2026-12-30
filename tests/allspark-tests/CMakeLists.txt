@@ -19,7 +19,7 @@ if (GGML_CPU)
         if (test_target STREQUAL "test-allspark-backend")
             target_link_libraries(${test_target} PRIVATE "${ALLSPARK_RUNTIME_ROOT}/lib/libruntime.so")
         endif()
-        if (test_target MATCHES "^test-allspark-(add|add-id|im2col|dsv4-hc-pre|dsv4-hc-post|backend|get-rows|div|abs|neg|sgn|clamp|sigmoid|silu|softplus|gelu|gelu-quick|exp|rope|cos|sqr|sin|leaky-relu|tanh|elu|hardswish|gelu-erf|floor|ceil|trunc|round|expm1|relu|l2-norm|hardsigmoid)$")
+        if (test_target MATCHES "^test-allspark-(add|add-id|im2col|dsv4-hc-pre|dsv4-hc-post|dsv4-hc-comb|top-k-mask|ssm-scan|get-rel-pos|backend|get-rows|div|abs|neg|sgn|clamp|sigmoid|silu|softplus|gelu|gelu-quick|exp|rope|cos|sqr|sin|leaky-relu|tanh|elu|hardswish|gelu-erf|floor|ceil|trunc|round|expm1|relu|l2-norm|hardsigmoid)$")
             target_include_directories(${test_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
             target_include_directories(${test_target} SYSTEM PRIVATE
                 "${ALLSPARK_ACLIB_ROOT}/include"
