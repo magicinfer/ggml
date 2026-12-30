@@ -72,6 +72,108 @@ static std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_ranked(const 
 }
 
 /**
+ * @brief Checks WKV7 F32 contiguous shapes against ACLIB restrictions.
+ * @param dst WKV7 node and its inputs.
+ * @return True if the node can be submitted.
+ */
+bool ggml_allspark_supports_rwkv_wkv7(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[6]) return false;
+    const auto * src = dst->src[0];
+    const auto * state = dst->src[6];
+    const int64_t width = src->ne[0], heads = src->ne[1], tokens = src->ne[2], batch = state->ne[1];
+    if ((width != 64 && width != 128) || heads <= 0 || tokens <= 0 || batch <= 0 || tokens % batch ||
+        src->ne[3] != 1 || state->ne[2] != 1 || state->ne[3] != 1 ||
+        heads > INT32_MAX / 4 / width / width || tokens > INT32_MAX / 4 / width / heads ||
+        batch > INT32_MAX / 4 / width / width / heads ||
+        tokens + width * batch > INT32_MAX / 4 / width / heads ||
+        state->ne[0] != width * width * heads || dst->ne[0] != width * heads ||
+        dst->ne[1] != tokens + width * batch || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+        dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) return false;
+    for (int index = 0; index < 7; ++index) {
+        const auto * input = dst->src[index];
+        if (!input || input->type != GGML_TYPE_F32 || !ggml_is_contiguous(input) ||
+            !ggml_allspark_descriptor_supported(input) ||
+            (index < 6 && !ggml_are_same_shape(src, input))) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues WKV7 with descriptors retained until stream completion.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported WKV7 node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_rwkv_wkv7(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    std::vector<std::unique_ptr<ggml_allspark_pool_alloc>> snapshots;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    for (int index = 0; index < 7; ++index) {
+        snapshots.emplace_back(std::make_unique<ggml_allspark_pool_alloc>(ctx));
+        ggml_tensor input = *dst->src[index];
+        input.data = ggml_allspark_read_input(ctx, &input, dst, *snapshots.back());
+        if (!input.data) return false;
+        pending->inputs.push_back(ggml_allspark_bind_ranked(&input, index == 6 ? 2 : 3));
+    }
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 2)};
+    pending->op = std::make_unique<allspark::aclib::RwkvWkv7Op>(pending->inputs, pending->outputs,
+        allspark::aclib::RwkvWkv7Attrs{}, ctx.aclib);
+    const bool ok = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (ok) for (auto & snapshot : snapshots) snapshot->allow_release();
+    return ok;
+}
+
+/**
+ * @brief Checks gated linear attention F32 shapes and scale.
+ * @param dst Gated linear attention node and its inputs.
+ * @return True if the node can be submitted.
+ */
+bool ggml_allspark_supports_gated_linear_attn(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[4] || !std::isfinite(ggml_get_op_params_f32(dst, 0))) return false;
+    const auto * src = dst->src[0];
+    const auto * state = dst->src[4];
+    const int64_t width = src->ne[0], heads = src->ne[1], tokens = src->ne[2], batch = state->ne[1];
+    if ((width != 64 && width != 128) || heads <= 0 || tokens <= 0 || batch <= 0 || tokens % batch ||
+        src->ne[3] != 1 || state->ne[2] != 1 || state->ne[3] != 1 ||
+        heads > INT32_MAX / 4 / width / width || tokens > INT32_MAX / 4 / width / heads ||
+        batch > INT32_MAX / 4 / width / width / heads ||
+        tokens + width * batch > INT32_MAX / 4 / width / heads ||
+        state->ne[0] != width * width * heads || dst->ne[0] != width * heads ||
+        dst->ne[1] != tokens + width * batch || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+        dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) return false;
+    for (int index = 0; index < 5; ++index) {
+        const auto * input = dst->src[index];
+        if (!input || input->type != GGML_TYPE_F32 || !ggml_is_contiguous(input) ||
+            !ggml_allspark_descriptor_supported(input) ||
+            (index < 4 && !ggml_are_same_shape(src, input))) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues gated linear attention until stream completion.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported gated linear attention node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_gated_linear_attn(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    std::vector<std::unique_ptr<ggml_allspark_pool_alloc>> snapshots;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    for (int index = 0; index < 5; ++index) {
+        snapshots.emplace_back(std::make_unique<ggml_allspark_pool_alloc>(ctx));
+        ggml_tensor input = *dst->src[index];
+        input.data = ggml_allspark_read_input(ctx, &input, dst, *snapshots.back());
+        if (!input.data) return false;
+        pending->inputs.push_back(ggml_allspark_bind_ranked(&input, index == 4 ? 2 : 3));
+    }
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 2)};
+    pending->op = std::make_unique<allspark::aclib::GatedLinearAttnOp>(pending->inputs, pending->outputs,
+        allspark::aclib::GatedLinearAttnAttrs(ggml_get_op_params_f32(dst, 0)), ctx.aclib);
+    const bool ok = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (ok) for (auto & snapshot : snapshots) snapshot->allow_release();
+    return ok;
+}
+
+/**
  * @brief Checks timestep embedding metadata against ACLIB restrictions.
  * @param dst Timestep embedding node.
  * @return True when descriptors and attributes are supported.

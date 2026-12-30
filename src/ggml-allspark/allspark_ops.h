@@ -3,6 +3,36 @@
 #include "common.h"
 
 /**
+ * @brief Checks WKV7 F32 contiguous shapes against ACLIB restrictions.
+ * @param dst WKV7 node and its inputs.
+ * @return True if the node can be submitted.
+ */
+bool ggml_allspark_supports_rwkv_wkv7(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues WKV7 with descriptors retained until stream completion.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported WKV7 node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_rwkv_wkv7(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks gated linear attention F32 shapes and scale.
+ * @param dst Gated linear attention node and its inputs.
+ * @return True if the node can be submitted.
+ */
+bool ggml_allspark_supports_gated_linear_attn(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues gated linear attention until stream completion.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported gated linear attention node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_gated_linear_attn(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks timestep embedding metadata against ACLIB restrictions.
  * @param dst Timestep embedding node.
  * @return True when descriptors and attributes are supported.

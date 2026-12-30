@@ -133,6 +133,10 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_RWKV_WKV7:
+            return ggml_allspark_rwkv_wkv7(ctx, dst);
+        case GGML_OP_GATED_LINEAR_ATTN:
+            return ggml_allspark_gated_linear_attn(ctx, dst);
         case GGML_OP_TIMESTEP_EMBEDDING:
             return ggml_allspark_timestep_embedding(ctx, dst);
         case GGML_OP_COUNT_EQUAL:
@@ -1279,6 +1283,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
+        case GGML_OP_RWKV_WKV7:
+            return ggml_allspark_supports_rwkv_wkv7(op);
+        case GGML_OP_GATED_LINEAR_ATTN:
+            return ggml_allspark_supports_gated_linear_attn(op);
         case GGML_OP_TIMESTEP_EMBEDDING:
             return ggml_allspark_supports_timestep_embedding(op);
         case GGML_OP_COUNT_EQUAL:
