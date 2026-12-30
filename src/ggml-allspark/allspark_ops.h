@@ -50,6 +50,57 @@ bool ggml_allspark_supports_gated_linear_attn(const ggml_tensor * dst);
 bool ggml_allspark_gated_linear_attn(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Checks TOP_K_MASK types, shapes and representable strides.
+ *
+ * @param dst Mask node and its optional inputs.
+ * @return True if ACLIB can represent the node.
+ */
+bool ggml_allspark_supports_top_k_mask(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues TOP_K_MASK including optional and empty inputs.
+ *
+ * @param ctx Backend context retaining execution resources until completion.
+ * @param dst Supported mask node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_top_k_mask(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks RWKV_WKV6 shapes and contiguous F32 layouts.
+ *
+ * @param dst Recurrent state node.
+ * @return True if the ACLIB descriptors are supported.
+ */
+bool ggml_allspark_supports_rwkv_wkv6(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues RWKV_WKV6 and retains its resources until completion.
+ *
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported recurrent state node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_rwkv_wkv6(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks DSV4_HC_COMB shapes, attributes and 32-bit byte limits.
+ *
+ * @param dst Combination node and its inputs.
+ * @return True if the descriptors and attributes are supported.
+ */
+bool ggml_allspark_supports_dsv4_hc_comb(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues DSV4_HC_COMB with strided read-only inputs.
+ *
+ * @param ctx Backend context retaining execution resources until completion.
+ * @param dst Supported combination node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_dsv4_hc_comb(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks timestep embedding metadata against ACLIB restrictions.
  * @param dst Timestep embedding node.
  * @return True when descriptors and attributes are supported.

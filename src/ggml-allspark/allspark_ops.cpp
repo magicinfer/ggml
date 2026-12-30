@@ -131,7 +131,7 @@ bool ggml_allspark_win_unpart(ggml_backend_allspark_context & ctx, ggml_tensor *
  *
  * @param src Validated recurrent input in ggml axis order.
  * @param data First element of the input or its overlap snapshot.
- * @param rank Three for token vectors, two for the initial state.
+ * @param rank Three for token vectors, two for tf or the initial state.
  * @return A non-owning descriptor with strides in elements.
  */
 static std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_recurrent_input(
@@ -248,6 +248,210 @@ bool ggml_allspark_gated_linear_attn(ggml_backend_allspark_context & ctx, ggml_t
         allspark::aclib::GatedLinearAttnAttrs(ggml_get_op_params_f32(dst, 0)), ctx.aclib);
     const bool ok = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
     if (ok) for (auto & snapshot : snapshots) snapshot->allow_release();
+    return ok;
+}
+
+/**
+ * @brief Checks TOP_K_MASK types, shapes and representable strides.
+ *
+ * @param dst Mask node and its optional inputs.
+ * @return True if ACLIB can represent the node.
+ */
+bool ggml_allspark_supports_top_k_mask(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1] ||
+        (dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_F32) ||
+        dst->src[0]->type != dst->type || dst->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(dst)) return false;
+    for (int index = -1; index < 5; ++index) {
+        const auto * tensor = index < 0 ? dst : dst->src[index];
+        if (!tensor) continue;
+        if ((index == 2 && tensor->type != GGML_TYPE_F32) ||
+            ((index == 3 || index == 4) && tensor->type != GGML_TYPE_I32)) return false;
+        const size_t size = ggml_type_size(tensor->type);
+        for (int axis = 0; axis < 4; ++axis) {
+            if (tensor->ne[axis] < 0 || tensor->nb[axis] % size || tensor->nb[axis] / size > INT64_MAX) return false;
+        }
+    }
+    const auto * mask = dst->src[0];
+    const auto * top = dst->src[1];
+    const auto * score = dst->src[2];
+    const auto * blocks = dst->src[3];
+    const auto * extra = dst->src[4];
+    if (mask->nb[0] != ggml_type_size(mask->type) || dst->ne[0] != mask->ne[0]) return false;
+    for (int axis = 1; axis < 4; ++axis) {
+        if (mask->ne[axis] <= 0 || top->ne[axis] % mask->ne[axis] || dst->ne[axis] != top->ne[axis] ||
+            (score && score->ne[axis] != top->ne[axis]) || (extra && extra->ne[axis] != top->ne[axis])) return false;
+    }
+    return !blocks || (blocks->ne[2] == 1 && blocks->ne[3] == 1 && (!score || blocks->ne[1] == score->ne[0]));
+}
+
+/**
+ * @brief Enqueues TOP_K_MASK including optional and empty inputs.
+ *
+ * @param ctx Backend context retaining execution resources until completion.
+ * @param dst Supported mask node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_top_k_mask(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    using namespace allspark::aclib;
+    if (ggml_is_empty(dst)) return true;
+    ggml_allspark_pool_alloc snapshot0(ctx), snapshot1(ctx), snapshot2(ctx), snapshot3(ctx), snapshot4(ctx);
+    ggml_allspark_pool_alloc * snapshots[] = {&snapshot0, &snapshot1, &snapshot2, &snapshot3, &snapshot4};
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    int last = 4;
+    while (last >= 2 && !dst->src[last]) --last;
+    for (int index = 0; index <= last; ++index) {
+        if (!dst->src[index]) {
+            pending->inputs.push_back(std::make_shared<Tensor>(DataType::kDefault, std::vector<int64_t>{}, nullptr));
+            continue;
+        }
+        ggml_tensor input = *dst->src[index];
+        if (!ggml_is_empty(&input)) {
+            input.data = ggml_allspark_read_input(ctx, &input, dst, *snapshots[index]);
+            if (!input.data) return false;
+        }
+        const int rank = index == 3 ? 2 : 4;
+        std::vector<int64_t> shape, strides;
+        for (int axis = rank - 1; axis >= 0; --axis) {
+            shape.push_back(input.ne[axis]);
+            strides.push_back(input.nb[axis] / ggml_type_size(input.type));
+        }
+        pending->inputs.push_back(std::make_shared<Tensor>(ggml_allspark_dtype(input.type), shape,
+            std::shared_ptr<void>(input.data, [](void *) {}), strides, 0));
+    }
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 4)};
+    pending->op = std::make_unique<TopKMaskOp>(pending->inputs, pending->outputs, TopKMaskAttrs{}, ctx.aclib);
+    const bool ok = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (ok) for (auto * snapshot : snapshots) snapshot->allow_release();
+    return ok;
+}
+
+/**
+ * @brief Checks RWKV_WKV6 shapes and contiguous F32 layouts.
+ *
+ * @param dst Recurrent state node.
+ * @return True if the ACLIB descriptors are supported.
+ */
+bool ggml_allspark_supports_rwkv_wkv6(const ggml_tensor * dst) {
+    if (!dst || dst->type != GGML_TYPE_F32 || !ggml_allspark_descriptor_supported(dst) ||
+        !ggml_is_contiguous(dst)) return false;
+    for (int index = 0; index < 6; ++index) {
+        const auto * input = dst->src[index];
+        if (!input || input->type != GGML_TYPE_F32 || !ggml_allspark_descriptor_supported(input) ||
+            !ggml_is_contiguous(input)) return false;
+    }
+    const auto * key = dst->src[0];
+    const auto * tf = dst->src[3];
+    const auto * state = dst->src[5];
+    const int64_t width = key->ne[0], heads = key->ne[1], tokens = key->ne[2], batch = state->ne[1];
+    if ((width != 64 && width != 128) || key->ne[3] != 1 || tokens % batch != 0 ||
+        !ggml_are_same_shape(key, dst->src[1]) || !ggml_are_same_shape(key, dst->src[2]) ||
+        !ggml_are_same_shape(key, dst->src[4]) || tf->ne[0] != width || tf->ne[1] != heads ||
+        tf->ne[2] != 1 || tf->ne[3] != 1 || state->ne[2] != 1 || state->ne[3] != 1 ||
+        heads > INT64_MAX / width / width) return false;
+    const int64_t max_rows = INT64_MAX / int64_t(sizeof(float)) / width / heads;
+    if (tokens > max_rows || batch > (max_rows - tokens) / width) return false;
+    return state->ne[0] == heads * width * width && dst->ne[0] == heads * width &&
+        dst->ne[1] == tokens + width * batch && dst->ne[2] == 1 && dst->ne[3] == 1;
+}
+
+/**
+ * @brief Enqueues RWKV_WKV6 and retains its resources until completion.
+ *
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported recurrent state node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_rwkv_wkv6(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    using namespace allspark::aclib;
+    ggml_allspark_pool_alloc key(ctx), value(ctx), receptance(ctx), first(ctx), decay(ctx), state(ctx);
+    ggml_allspark_pool_alloc * snapshots[] = {&key, &value, &receptance, &first, &decay, &state};
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    for (int index = 0; index < 6; ++index) {
+        const ggml_tensor * input = dst->src[index];
+        void * data = ggml_allspark_read_input(ctx, input, dst, *snapshots[index]);
+        if (!data) return false;
+        const int rank = index == 3 || index == 5 ? 2 : 3;
+        pending->inputs.push_back(ggml_allspark_bind_recurrent_input(input, data, rank));
+    }
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 2)};
+    pending->op = std::make_unique<RwkvWkv6Op>(pending->inputs, pending->outputs, RwkvWkv6Attrs{}, ctx.aclib);
+    const bool ok = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (ok) for (auto * snapshot : snapshots) snapshot->allow_release();
+    return ok;
+}
+
+/**
+ * @brief Checks both logical size and storage span for DSV4_HC_COMB.
+ *
+ * Strided inputs can have gaps or overlapping rows. ACLIB limits both
+ * byte counts independently, including for the contiguous output.
+ *
+ * @param tensor Input or output descriptor in ggml axis order.
+ * @return True for a nonempty F32 tensor within the signed 32-bit limits.
+ */
+static bool ggml_allspark_hc_comb_tensor_supported(const ggml_tensor * tensor) {
+    if (!tensor || tensor->type != GGML_TYPE_F32 || !ggml_allspark_descriptor_supported(tensor)) {
+        return false;
+    }
+    int64_t elements = 1;
+    for (int64_t extent : tensor->ne) {
+        if (extent > INT32_MAX / int64_t(sizeof(float)) / elements) {
+            return false;
+        }
+        elements *= extent;
+    }
+    size_t span;
+    return ggml_allspark_nbytes(tensor, span) && span <= INT32_MAX;
+}
+
+/**
+ * @brief Checks DSV4_HC_COMB shapes, attributes and 32-bit byte limits.
+ *
+ * @param dst Combination node and its inputs.
+ * @return True if the descriptors and attributes are supported.
+ */
+bool ggml_allspark_supports_dsv4_hc_comb(const ggml_tensor * dst) {
+    if (!ggml_allspark_hc_comb_tensor_supported(dst) || !ggml_is_contiguous(dst) ||
+        ggml_get_op_params_i32(dst, 1) <= 0) return false;
+    for (int index = 0; index < 3; ++index) {
+        if (!ggml_allspark_hc_comb_tensor_supported(dst->src[index])) return false;
+    }
+    const auto * mixes = dst->src[0];
+    const auto * scale = dst->src[1];
+    const auto * base = dst->src[2];
+    return mixes->ne[0] == 24 && mixes->ne[2] == 1 && mixes->ne[3] == 1 &&
+        scale->ne[0] >= 3 && scale->ne[1] == 1 && scale->ne[2] == 1 && scale->ne[3] == 1 &&
+        base->ne[0] == 24 && base->ne[1] == 1 && base->ne[2] == 1 && base->ne[3] == 1 &&
+        dst->ne[0] == 4 && dst->ne[1] == 4 && dst->ne[2] == mixes->ne[1] && dst->ne[3] == 1;
+}
+
+/**
+ * @brief Enqueues DSV4_HC_COMB with strided read-only inputs.
+ *
+ * @param ctx Backend context retaining execution resources until completion.
+ * @param dst Supported combination node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_dsv4_hc_comb(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    using namespace allspark::aclib;
+    ggml_allspark_pool_alloc mixes_snapshot(ctx), scale_snapshot(ctx), base_snapshot(ctx);
+    ggml_tensor mixes = *dst->src[0], scale = *dst->src[1], base = *dst->src[2];
+    mixes.data = ggml_allspark_read_input(ctx, &mixes, dst, mixes_snapshot);
+    scale.data = ggml_allspark_read_input(ctx, &scale, dst, scale_snapshot);
+    base.data = ggml_allspark_read_input(ctx, &base, dst, base_snapshot);
+    if (!mixes.data || !scale.data || !base.data) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(&mixes, 2), ggml_allspark_bind_ranked(&scale, 1),
+                       ggml_allspark_bind_ranked(&base, 1)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 3)};
+    pending->op = std::make_unique<Dsv4HcCombOp>(pending->inputs, pending->outputs,
+        Dsv4HcCombAttrs{ggml_get_op_params_f32(dst, 0), ggml_get_op_params_i32(dst, 1)}, ctx.aclib);
+    const bool ok = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (ok) {
+        mixes_snapshot.allow_release();
+        scale_snapshot.allow_release();
+        base_snapshot.allow_release();
+    }
     return ok;
 }
 
