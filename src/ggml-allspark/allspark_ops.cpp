@@ -72,6 +72,58 @@ static std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_ranked(const 
 }
 
 /**
+ * @brief Validates the window grid including partial right and bottom tiles.
+ *
+ * @param dst Window reconstruction node.
+ * @return True for dense FP32 tensors with exactly one image's windows.
+ */
+bool ggml_allspark_supports_win_unpart(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0]) {
+        return false;
+    }
+    const ggml_tensor * src = dst->src[0];
+    const int64_t width = dst->ne[1];
+    const int64_t height = dst->ne[2];
+    const int64_t window = ggml_get_op_params_i32(dst, 0);
+    size_t span;
+    if (window <= 0 || width <= 0 || width > INT32_MAX || height <= 0 || height > INT32_MAX ||
+        src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || dst->ne[3] != 1 ||
+        src->ne[0] != dst->ne[0] || src->ne[1] != window || src->ne[2] != window ||
+        !ggml_allspark_storage_layout(src, false, span) || !ggml_allspark_storage_layout(dst, true, span) ||
+        !ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    return src->ne[3] == ((width - 1) / window + 1) * ((height - 1) / window + 1);
+}
+
+/**
+ * @brief Binds [N, w, w, C] windows and a rank-three [H, W, C] image.
+ *
+ * @param ctx Backend owning the stream and any input snapshot.
+ * @param dst Preallocated image with the requested crop dimensions.
+ * @return True if the reconstruction was queued successfully.
+ */
+bool ggml_allspark_win_unpart(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_pool_alloc snapshot(ctx);
+    ggml_tensor src = *dst->src[0];
+    src.data = ggml_allspark_read_input(ctx, &src, dst, snapshot);
+    if (!src.data) {
+        return false;
+    }
+
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(&src, 4)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 3)};
+    pending->op = std::make_unique<allspark::aclib::WinUnpartOp>(pending->inputs, pending->outputs,
+        allspark::aclib::WinUnpartAttrs(dst->ne[1], dst->ne[2], ggml_get_op_params_i32(dst, 0)), ctx.aclib);
+    const bool ok = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (ok) {
+        snapshot.allow_release();
+    }
+    return ok;
+}
+
+/**
  * @brief Checks timestep embedding metadata against ACLIB restrictions.
  * @param dst Timestep embedding node.
  * @return True when descriptors and attributes are supported.
