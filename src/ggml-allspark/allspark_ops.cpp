@@ -2474,7 +2474,9 @@ bool ggml_allspark_upscale(ggml_backend_allspark_context & ctx, ggml_tensor * ds
         void * indices = index_memory->data();
         index_memory->defer_release();
         temporaries.push_back(std::move(index_memory));
-        pending->device_indices = indices;
+        pending->host_constants = pending->host_indices.data();
+        pending->device_constants = indices;
+        pending->constant_bytes = pending->host_indices.size() * sizeof(int64_t);
         ggml_allspark_tensor_layout input_layout, output_layout, index_layout;
         for (int dim = GGML_MAX_DIMS - 1; dim >= 0; --dim) input_layout.append(shape[dim], strides[dim]);
         shape[axis] = output_size;
@@ -2694,34 +2696,47 @@ static bool ggml_allspark_aclib_check(allspark::aclib::Status status, const char
 }
 
 /**
- * @brief Restores UPSCALE indices before each gather on a reusable pool block.
+ * @brief Restores task constants before each use of shared temporary storage.
  *
  * @param ctx Backend owning the stream used for execution or capture.
  * @return True if the transfer succeeded or no upload was needed.
  */
-bool ggml_allspark_inflight_op::upload_indices(ggml_backend_allspark_context & ctx) const {
-    return !device_indices || ggml_allspark_check(ctx.copy_async(device_indices, host_indices.data(),
-            host_indices.size() * sizeof(int64_t), rtMemcpyHostToDevice, ctx.stream), "UPSCALE index copy", ctx.device);
+bool ggml_allspark_inflight_op::upload_constants(ggml_backend_allspark_context & ctx) const {
+    return !device_constants || ggml_allspark_check(ctx.copy_async(device_constants, host_constants,
+            constant_bytes, rtMemcpyHostToDevice, ctx.stream), "operator constants H2D", ctx.device);
 }
 
 /**
- * @brief Matches only F32 MmOp layouts validated with strided output.
- * @return True when this task can consume VA-backed workspace.
+ * @brief Checks the ACLIB consumer of a nonempty workspace.
+ *
+ * Sizes come from GetWorkspaceSize. A ggml node can lower to several
+ * different consumers, including a matrix product per tile.
+ *
+ * @return True for tasks validated with a stable, page-aligned mapping.
  */
 bool ggml_allspark_inflight_op::supports_vmm() const {
     using namespace allspark::aclib;
+    // Runtime 1.0.8 rejects mapped scratch for ArgsortOp and ScatterOp_
+    // during graph instantiation. Keep unverified consumers on the ordinary pool.
+    if (std::holds_alternative<std::unique_ptr<TopkOp>>(op) ||
+        std::holds_alternative<std::unique_ptr<LayerNormOp>>(op) ||
+        std::holds_alternative<std::unique_ptr<L2NormOp>>(op)) {
+        return true;
+    }
     if (!std::holds_alternative<std::unique_ptr<MmOp>>(op) || inputs.size() != 2 || outputs.size() != 1) {
         return false;
     }
-    const auto matrix = [](const std::shared_ptr<Tensor> & t, int64_t rows, int64_t cols, int64_t stride) {
+    const auto matrix = [](const std::shared_ptr<Tensor> & t) {
         return t && t->dtype == DataType::kFloat32 && !t->offset && t->shape.size() == 2 &&
-               t->shape[0] == rows && t->shape[1] == cols && t->strides.size() == 2 &&
-               t->strides[0] == stride && t->strides[1] == 1;
+               t->strides.size() == 2 && t->shape[0] > 0 && t->shape[1] > 0 &&
+               t->strides[0] > 0 && t->strides[1] > 0;
     };
-    const auto matches = [&](int64_t m, int64_t n) {
-        return matrix(inputs[0], m, 32, 32) && matrix(inputs[1], 32, n, n) && matrix(outputs[0], m, n, n + 8);
-    };
-    return matches(128, 128) || matches(1024, 768);
+    // MUL_MAT transposes the right operand. Q4_0 OUT_PROD reads alternating
+    // columns of the decoded buffer and writes consecutive output tiles.
+    return matrix(inputs[0]) && matrix(inputs[1]) && matrix(outputs[0]) &&
+           inputs[0]->shape[1] == inputs[1]->shape[0] && inputs[0]->shape[0] == outputs[0]->shape[0] &&
+           inputs[1]->shape[1] == outputs[0]->shape[1] && outputs[0]->strides[1] == 1 &&
+           outputs[0]->strides[0] >= outputs[0]->shape[1];
 }
 
 /**
@@ -2802,7 +2817,7 @@ bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, const ggml_
     ctx.inflight.push_back(std::move(pending));
     workspace.defer_release();
     ctx.pool.vmm.idle = false;
-    if (!ctx.inflight.back()->upload_indices(ctx) ||
+    if (!ctx.inflight.back()->upload_constants(ctx) ||
         !ggml_allspark_aclib_check(ctx.inflight.back()->execute_async(), "ExecutorASync", dst, ctx)) {
         return false;
     }
@@ -3143,21 +3158,16 @@ static void ggml_allspark_rope_coefficients(const ggml_tensor * dst, const ggml_
 }
 
 /**
- * @brief Reads dynamic positions and factors in stream order and uploads RoPE tables.
+ * @brief Reads RoPE inputs before lookup so changed values cannot reuse a stale table.
  *
  * @param ctx Backend retaining transfers even on partial submission failure.
  * @param dst Forward node with device-resident inputs.
  * @param plan Validated metadata and byte spans.
- * @param device Pool allocation for both coefficient planes.
- * @return True once the upload has been queued.
+ * @return Immutable host snapshot or null on transfer failure.
  */
-static bool ggml_allspark_rope_upload(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
-        const ggml_allspark_rope_plan & plan, void * device) {
-    struct host_inputs {
-        std::vector<int32_t> positions;
-        std::vector<float> factors;
-    };
-    auto inputs = std::make_shared<host_inputs>();
+std::shared_ptr<const ggml_allspark_rope_inputs> ggml_allspark_read_rope_inputs(
+        ggml_backend_allspark_context & ctx, const ggml_tensor * dst, const ggml_allspark_rope_plan & plan) {
+    auto inputs = std::make_shared<ggml_allspark_rope_inputs>();
     inputs->positions.resize(dst->src[1]->ne[0]);
     if (dst->src[2]) {
         inputs->factors.resize(plan.mode == GGML_ROPE_TYPE_VISION ? dst->ne[0] / 2 : plan.rotary_dim / 2);
@@ -3171,18 +3181,9 @@ static bool ggml_allspark_rope_upload(ggml_backend_allspark_context & ctx, const
         (dst->src[2] && !ggml_allspark_check(ctx.copy_async(inputs->factors.data(), dst->src[2]->data,
                 inputs->factors.size() * sizeof(float), rtMemcpyDeviceToHost, ctx.stream), "RoPE factors D2H", ctx.device)) ||
         !ggml_allspark_wait(ctx)) {
-        return false;
+        return nullptr;
     }
-
-    auto table = std::make_shared<std::vector<float>>(dst->ne[2] *
-            (plan.mode == GGML_ROPE_TYPE_VISION ? dst->ne[0] : plan.rotary_dim));
-    ggml_allspark_rope_coefficients(dst, plan, inputs->positions.data(),
-            dst->src[2] ? inputs->factors.data() : nullptr, table->data());
-    auto upload = std::make_unique<ggml_allspark_inflight_op>();
-    upload->host_buffer = table;
-    ctx.inflight.push_back(std::move(upload));
-    return ggml_allspark_check(ctx.copy_async(device, table->data(), table->size() * sizeof(float),
-            rtMemcpyHostToDevice, ctx.stream), "RoPE coefficients H2D", ctx.device);
+    return inputs;
 }
 
 /**
@@ -3249,9 +3250,11 @@ static bool ggml_allspark_rope_store(ggml_backend_allspark_context & ctx, ggml_t
  *
  * @param ctx Stream and temporary pool for casts, packing and rotation.
  * @param dst Output node. Exact input aliases use independent ACLIB storage.
+ * @param inputs Validated graph snapshot or null to read current inputs.
  * @return True after all operations have been queued on the same stream.
  */
-bool ggml_allspark_rope(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+bool ggml_allspark_rope(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
+        const ggml_allspark_rope_inputs * inputs) {
     using namespace allspark::aclib;
     ggml_allspark_rope_plan plan;
     if (!ggml_allspark_prepare_rope(dst, plan) || !ggml_allspark_tensor_storage(dst, ctx.device, plan.spans[3])) {
@@ -3285,9 +3288,16 @@ bool ggml_allspark_rope(ggml_backend_allspark_context & ctx, ggml_tensor * dst) 
     packed.defer_release();
     expanded.defer_release();
     rotated.defer_release();
-    if (!ggml_allspark_rope_upload(ctx, dst, plan, table.data())) {
-        return false;
+    const auto current = inputs ? nullptr : ggml_allspark_read_rope_inputs(ctx, dst, plan);
+    if (!inputs) {
+        if (!current) {
+            return false;
+        }
+        inputs = current.get();
     }
+    auto coefficients = std::make_shared<std::vector<float>>(table_bytes / sizeof(float));
+    ggml_allspark_rope_coefficients(dst, plan, inputs->positions.data(),
+            dst->src[2] ? inputs->factors.data() : nullptr, coefficients->data());
 
     auto layout = plan.dense;
     void * input = x->data;
@@ -3318,6 +3328,10 @@ bool ggml_allspark_rope(ggml_backend_allspark_context & ctx, ggml_tensor * dst) 
     }
 
     auto rope = std::make_unique<ggml_allspark_inflight_op>();
+    rope->host_buffer = coefficients;
+    rope->host_constants = coefficients->data();
+    rope->device_constants = table.data();
+    rope->constant_bytes = table_bytes;
     auto * sine = static_cast<char *>(table.data()) + table_bytes / 2;
     rope->inputs = { source, ggml_allspark_bind_aclib_tensor(DataType::kFloat32, table.data(), plan.coefficients),
                              ggml_allspark_bind_aclib_tensor(DataType::kFloat32, sine, plan.coefficients) };
@@ -4894,17 +4908,13 @@ bool ggml_allspark_scale(ggml_backend_allspark_context & ctx, ggml_tensor * dst)
     ggml_allspark_pool_alloc constants(ctx);
     if (!constants.alloc(2 * sizeof(float), GGML_ALLSPARK_ALIGNMENT)) return false;
     constants.defer_release();
-    auto staging = std::make_unique<ggml_allspark_inflight_op>();
-    memcpy(staging->host_data.data(), &values[0], sizeof(float));
-    memcpy(staging->host_data.data() + sizeof(float), &values[1], sizeof(float));
-    const auto * host = staging->host_data.data();
-    ctx.inflight.push_back(std::move(staging));
-    if (!ggml_allspark_check(ctx.copy_async(constants.data(), host, sizeof(float), rtMemcpyHostToDevice, ctx.stream), "scale scalar H2D", ctx.device) ||
-        !ggml_allspark_check(ctx.copy_async((char *) constants.data() + sizeof(float), host + sizeof(float), sizeof(float),
-            rtMemcpyHostToDevice, ctx.stream), "scale bias H2D", ctx.device)) return false;
     auto source = ggml_allspark_bind_aclib_tensor(dtype, input_data, src_layout);
     auto output = ggml_allspark_bind_aclib_tensor(dtype, dst->data, dst_layout);
     auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    memcpy(pending->host_data.data(), values, sizeof(values));
+    pending->host_constants = pending->host_data.data();
+    pending->device_constants = constants.data();
+    pending->constant_bytes = sizeof(values);
     if (inplace && !multiply) {
         pending->inputs = {source,
             ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, constants.data(), scalar_layout),

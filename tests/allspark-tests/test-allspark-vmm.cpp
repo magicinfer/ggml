@@ -126,7 +126,7 @@ struct matrix_case {
     }
 
     /** @brief Constructs the exact validated descriptors, including output padding. */
-    std::unique_ptr<ggml_allspark_inflight_op> task(ggml_backend_allspark_context & ctx) const {
+    std::unique_ptr<ggml_allspark_inflight_op> task(ggml_backend_allspark_context & ctx, bool transpose = false) const {
         using namespace allspark::aclib;
         const auto tensor = [](void * data, int64_t rows, int64_t cols, int64_t stride) {
             return std::make_shared<Tensor>(DataType::kFloat32, std::vector<int64_t>{rows, cols},
@@ -135,11 +135,11 @@ struct matrix_case {
         auto op = std::make_unique<ggml_allspark_inflight_op>();
         op->inputs = { tensor(x, m, 32, 32), tensor(w, 32, n, n) };
         op->outputs = { tensor(y, m, n, n + 8) };
+        if (transpose) {
+            op->inputs[1]->strides = { 1, 32 };
+        }
         op->op = std::make_unique<MmOp>(op->inputs, op->outputs, MmAttrs{}, ctx.aclib);
         GGML_ASSERT(op->supports_vmm());
-        op->inputs[1]->strides = { 1, 32 };
-        GGML_ASSERT(!op->supports_vmm());
-        op->inputs[1]->strides = { n, 1 };
         return op;
     }
 
@@ -232,11 +232,11 @@ void test_mixed(ggml_backend_allspark_context & ctx, const matrix_case & mm) {
 void test_graphs(ggml_backend_allspark_context & ctx, const matrix_case & a, const matrix_case & b,
         int alternating, simulator_provider * simulator) {
     auto & vmm = ctx.pool.vmm;
-    const auto capture = [&](const matrix_case & mm) {
+    const auto capture = [&](const matrix_case & mm, bool transpose = false) {
         ggml_allspark_graph entry;
         entry.resources = std::make_shared<ggml_allspark_graph_resources>(ctx.pool);
         auto & resources = *entry.resources;
-        resources.ops.push_back(mm.task(ctx));
+        resources.ops.push_back(mm.task(ctx, transpose));
         ggml_allspark_pool_alloc borrow(ctx);
         GGML_ASSERT(ggml_allspark_graph_bind_workspace(ctx, resources, borrow) == GGML_STATUS_SUCCESS);
         GGML_ASSERT(resources.workspace == &vmm.slot && resources.workspace_peak > 0);
@@ -244,6 +244,17 @@ void test_graphs(ggml_backend_allspark_context & ctx, const matrix_case & a, con
         GGML_ASSERT(ggml_allspark_graph_launch(ctx, entry, borrow));
         return entry;
     };
+    {
+        matrix_case transposed(16, 24);
+        transposed.fill(3);
+        auto entry = capture(transposed, true);
+        ggml_allspark_pool_alloc replay(ctx);
+        for (int i = 0; i < 128; ++i) {
+            GGML_ASSERT(ggml_allspark_graph_launch(ctx, entry, replay));
+        }
+        ggml_allspark_synchronize(ctx);
+        transposed.check(3);
+    }
     a.fill(2);
     auto first = capture(a);
     void * base = vmm.slot.data;

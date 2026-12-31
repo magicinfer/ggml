@@ -37,12 +37,21 @@ static void test_replay(ggml_backend_t backend, ggml_backend_t eager, ggml_conte
     using bytes = std::vector<uint8_t>;
     const size_t size = ggml_nbytes(output);
     const bytes poison(size, 0xa5);
-    auto * other = output->src[1] == input ? output->src[0] : output->src[1];
-    if (other && other->data != output->data) {
+    for (auto * other : output->src) {
+        if (!other || other == input || other->view_src == input || other->data == output->data) {
+            continue;
+        }
         if (other->type == GGML_TYPE_I32) {
-            const int32_t ids[] = { 3, 1 };
-            GGML_ASSERT(ggml_nbytes(other) == sizeof(ids));
-            ggml_backend_tensor_set(other, ids, 0, sizeof(ids));
+            std::vector<int32_t> ids(ggml_nelements(other));
+            for (size_t i = 0; i < ids.size(); ++i) {
+                ids[i] = output->op == GGML_OP_COUNT_EQUAL ? 0 : i % 2;
+            }
+            if (output->op == GGML_OP_SET_ROWS) {
+                GGML_ASSERT(ids.size() == 2);
+                ids[0] = 3;
+                ids[1] = 1;
+            }
+            ggml_backend_tensor_set(other, ids.data(), 0, ggml_nbytes(other));
         } else if (other->type == GGML_TYPE_F32) {
             std::vector<float> values(ggml_nelements(other), 0.5f);
             ggml_backend_tensor_set(other, values.data(), 0, ggml_nbytes(other));
@@ -62,20 +71,27 @@ static void test_replay(ggml_backend_t backend, ggml_backend_t eager, ggml_conte
         if (input->type == GGML_TYPE_I32) {
             std::vector<int32_t> ids(ggml_nelements(input));
             for (size_t i = 0; i < ids.size(); ++i) {
-                ids[i] = (i + k) % other->ne[1];
+                ids[i] = output->op == GGML_OP_COUNT_EQUAL ? k : (i + k) % output->src[0]->ne[1];
             }
             std::memcpy(data[k].data(), ids.data(), data[k].size());
         } else {
-            GGML_ASSERT(input->type == GGML_TYPE_F32);
+            GGML_ASSERT(input->type == GGML_TYPE_F32 || input->type == GGML_TYPE_F16);
             std::vector<float> values(ggml_nelements(input));
             for (size_t i = 0; i < values.size(); ++i) {
                 const int v = int((i + k * 11) % 23);
-                values[i] = output->op == GGML_OP_LOG ? (v + 1) * 0.125f : (v - 10) * 0.125f;
+                values[i] = (output->op == GGML_OP_LOG || output->op == GGML_OP_SQRT) ? (v + 1) * 0.125f : (v - 10) * 0.125f;
+            }
+            if (output->op == GGML_OP_ROPE && input == output->src[2]) {
+                std::fill(values.begin(), values.end(), 1.0f + k);
             }
             if (output->op == GGML_OP_SOLVE_TRI) {
                 values = { 2, 0, 0, 1, 3, 0, 1, 2, 4 + float(k) };
             }
-            std::memcpy(data[k].data(), values.data(), data[k].size());
+            if (input->type == GGML_TYPE_F16) {
+                ggml_get_type_traits(input->type)->from_float_ref(values.data(), data[k].data(), values.size());
+            } else {
+                std::memcpy(data[k].data(), values.data(), data[k].size());
+            }
         }
         ggml_backend_tensor_set(input, data[k].data(), 0, data[k].size());
         ggml_backend_tensor_set(output, poison.data(), 0, size);
@@ -83,7 +99,7 @@ static void test_replay(ggml_backend_t backend, ggml_backend_t eager, ggml_conte
         expected[k].resize(size);
         ggml_backend_tensor_get(output, expected[k].data(), 0, size);
     }
-    GGML_ASSERT(output->op == GGML_OP_FILL || expected[0] != expected[1]);
+    GGML_ASSERT(output->op == GGML_OP_FILL || output->op == GGML_OP_ARANGE || expected[0] != expected[1]);
 
     constexpr size_t rounds = 8;
     std::vector<bytes> results(rounds, bytes(size));
@@ -103,15 +119,28 @@ static void test_replay(ggml_backend_t backend, ggml_backend_t eager, ggml_conte
     for (const auto * block : resources.blocks) {
         GGML_ASSERT(!block->used && block->graph_refs && block->graph_temporary == (block != resources.workspace));
     }
-    if (output->op == GGML_OP_ARGSORT) {
-        GGML_ASSERT(resources.workspace != &state.pool.vmm.slot);
-        GGML_ASSERT(!resources.ops.empty() && !resources.ops.front()->supports_vmm());
+    const auto & vmm = state.pool.vmm;
+    const bool mapped = resources.workspace == &vmm.slot;
+    if (resources.workspace_peak) {
+        GGML_ASSERT(resources.workspace && resources.workspace->capacity >= resources.workspace_peak);
+        if (output->op == GGML_OP_ARGSORT || output->op == GGML_OP_SET_ROWS) {
+            GGML_ASSERT(!mapped);
+        } else if (vmm.required && state.pool.cache_limit && resources.workspace_peak <= vmm.slot.capacity &&
+                   (output->op == GGML_OP_NORM || output->op == GGML_OP_L2_NORM ||
+                    output->op == GGML_OP_TOP_K || output->op == GGML_OP_OUT_PROD)) {
+            GGML_ASSERT(mapped);
+        }
+    } else {
+        GGML_ASSERT(!resources.workspace);
     }
+    std::fprintf(stderr, "AllSpark graph: %s workspace=%zu pool=%s\n", name, resources.workspace_peak,
+                 mapped ? "vmm" : resources.workspace ? "ordinary" : "none");
+    const size_t growths = vmm.growths;
     const size_t allocations = state.pool.stats.new_allocations;
     // No transfers or host waits between consecutive launches.
     constexpr size_t burst = 128;
     ggml_backend_tensor_set(output, poison.data(), 0, size);
-    // The first submission may read indices. A continuous replay must not wait.
+    // The first submission may read indices or RoPE inputs. A continuous replay must not wait.
     GGML_ASSERT(ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS);
     const auto wait = state.synchronize_stream;
     state.synchronize_stream = [](rtStream_t) { return rtErrorInvalidValue; };
@@ -119,11 +148,12 @@ static void test_replay(ggml_backend_t backend, ggml_backend_t eager, ggml_conte
         GGML_ASSERT(ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS);
     }
     state.synchronize_stream = wait;
-    GGML_ASSERT(state.inflight_graphs.size() == 1 && cache.captures == captures + 1);
-    GGML_ASSERT(cache.bypasses == bypasses && cache.hits == hits + rounds + burst - 1);
+    const size_t variants = output->op == GGML_OP_ROPE && input != output->src[0] ? 2 : 1;
+    GGML_ASSERT(state.inflight_graphs.size() == 1 && cache.captures == captures + variants);
+    GGML_ASSERT(cache.bypasses == bypasses && cache.hits == hits + rounds + burst - variants);
     ggml_backend_synchronize(backend);
     ggml_backend_tensor_get(output, results.front().data(), 0, size);
-    GGML_ASSERT(state.pool.stats.new_allocations == allocations);
+    GGML_ASSERT(state.pool.stats.new_allocations == allocations && vmm.growths == growths);
     GGML_ASSERT(results.front() == expected.back() && state.inflight_graphs.empty());
     if (output->op == GGML_OP_GET_ROWS || output->op == GGML_OP_SET_ROWS) {
         auto * ids = output->src[1];
@@ -192,6 +222,82 @@ static void test_matching(ggml_backend_t backend) {
     check(GGML_TYPE_F16, 0.5f);
     GGML_ASSERT(cache.captures == captures + 3 && cache.hits == hits + 1);
     std::puts("AllSpark graph: dtype and parameter matching passed");
+}
+
+/**
+ * @brief Verifies matching of a fourth source and reuse after restoring its address.
+ *
+ * @param backend Graph-enabled backend with room for both bindings.
+ */
+static void test_source_binding(ggml_backend_t backend) {
+    auto & cache = *static_cast<ggml_backend_allspark_context *>(backend->context)->graph_cache;
+    const size_t captures = cache.captures;
+    const size_t hits = cache.hits;
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 8, 2);
+    auto * residual = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 8, 3, 2);
+    auto * post = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 3, 2);
+    auto * first = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 3, 3, 2);
+    auto * second = ggml_dup_tensor(ctx.get(), first);
+    auto * y = ggml_dsv4_hc_post(ctx.get(), x, residual, post, first);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, y);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    GGML_ASSERT(buffer);
+    for (auto * src : { x, residual, post, first, second }) {
+        std::vector<float> values(ggml_nelements(src), src == second ? 2.0f : 1.0f);
+        ggml_backend_tensor_set(src, values.data(), 0, ggml_nbytes(src));
+    }
+    const auto run = [&](ggml_tensor * src) {
+        y->src[3] = src;
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        std::vector<float> result(ggml_nelements(y));
+        ggml_backend_tensor_get(y, result.data(), 0, ggml_nbytes(y));
+        return result;
+    };
+    const auto original = run(first);
+    GGML_ASSERT(run(second) != original);
+    GGML_ASSERT(run(first) == original);
+    GGML_ASSERT(cache.captures == captures + 2 && cache.hits == hits + 1);
+    std::puts("AllSpark graph: fourth source rebinding passed");
+}
+
+/**
+ * @brief Checks a normalization and reduction chain with a recycled intermediate.
+ *
+ * @param backend Graph-enabled backend.
+ * @param eager Reference backend using direct execution.
+ */
+static void test_normalization_chain(ggml_backend_t backend, ggml_backend_t eager) {
+    auto & cache = *static_cast<ggml_backend_allspark_context *>(backend->context)->graph_cache;
+    const size_t captures = cache.captures;
+    const size_t hits = cache.hits;
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 8, 3);
+    auto * normalized = ggml_rms_norm(ctx.get(), x, 1e-5f);
+    auto * sum = ggml_sum_rows(ctx.get(), ggml_sqr(ctx.get(), normalized));
+    auto * y = ggml_sqrt(ctx.get(), sum);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, y);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    GGML_ASSERT(buffer);
+    std::array<float, 24> input;
+    std::array<float, 3> expected, actual;
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = float(i + 1) / 32;
+    }
+    ggml_backend_tensor_set(x, input.data(), 0, sizeof(input));
+    GGML_ASSERT(ggml_backend_graph_compute(eager, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_tensor_get(y, expected.data(), 0, sizeof(expected));
+    // SQR has finished consuming the normalization result before SUM_ROWS writes.
+    sum->data = normalized->data;
+    for (int i = 0; i < 128; ++i) {
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS);
+    }
+    ggml_backend_synchronize(backend);
+    ggml_backend_tensor_get(y, actual.data(), 0, sizeof(actual));
+    GGML_ASSERT(actual == expected && cache.captures == captures + 1 && cache.hits == hits + 127);
+    std::puts("AllSpark graph: normalization chain and intermediate reuse passed");
 }
 
 /**
@@ -358,20 +464,213 @@ static void test_temporary_reuse() {
 }
 
 /**
+ * @brief Captures two workspace consumers before the reference stream exists.
+ *
+ * The first allocation must grow on an idle stream with a single backend.
+ * Each normalized row preserves the order of its input values.
+ *
+ * @param backend Graph-enabled backend with an empty cache.
+ */
+static void test_workspace(ggml_backend_t backend) {
+    auto & state = *static_cast<ggml_backend_allspark_context *>(backend->context);
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 3, 8);
+    auto * norm = ggml_norm(ctx.get(), ggml_transpose(ctx.get(), input), 1e-5f);
+    auto * top = ggml_top_k(ctx.get(), norm, 3);
+    auto * sorted = ggml_argsort(ctx.get(), norm, GGML_SORT_ORDER_ASC);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    GGML_ASSERT(buffer);
+    std::array<float, 24> values;
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = float(i);
+    }
+    ggml_backend_tensor_set(input, values.data(), 0, sizeof(values));
+    auto & cache = *state.graph_cache;
+    const auto & vmm = state.pool.vmm;
+    for (auto * output : { top, sorted }) {
+        auto * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, output);
+        const size_t captures = cache.captures;
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(cache.captures == captures + 1 && cache.bypasses == 0);
+        const auto & resources = *cache.lru.front().resources;
+        if (vmm.required && state.pool.cache_limit) {
+            // One incompatible consumer selects ordinary scratch for the whole graph.
+            GGML_ASSERT(resources.workspace_peak && vmm.growths == 1);
+            GGML_ASSERT((resources.workspace == &vmm.slot) == (output == top));
+        }
+        std::array<int32_t, 24> indices;
+        ggml_backend_tensor_get(output, indices.data(), 0, ggml_nbytes(output));
+        const int width = output->ne[0];
+        for (int row = 0; row < 3; ++row) {
+            auto * begin = indices.data() + row * width;
+            if (output == top) {
+                std::sort(begin, begin + width);
+            }
+            for (int i = 0; i < width; ++i) {
+                GGML_ASSERT(begin[i] == 8 - width + i);
+            }
+        }
+    }
+}
+
+/**
  * @brief Runs direct device paths with a fresh allocation for each graph.
  *
  * @return Zero after all capture and replay checks pass.
  */
 int main() {
     ggml_backend_ptr backend(ggml_backend_init_by_name("allspark:0", "graph=on"));
+    GGML_ASSERT(backend);
+    test_workspace(backend.get());
     ggml_backend_ptr eager(ggml_backend_init_by_name("allspark:0", "graph=off"));
-    GGML_ASSERT(backend && eager);
+    GGML_ASSERT(eager);
     const auto run = [&](auto build) {
         ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
         auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 8, 3);
         auto * y = build(ctx.get(), x);
         test_replay(backend.get(), eager.get(), ctx.get(), x, y);
     };
+    run([](auto * c, auto *) { return ggml_arange(c, -3.0f, 5.0f, 0.25f); });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_4d(c, GGML_TYPE_F32, 4, 1, 2, 1);
+        return ggml_diag(c, x);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_2d(c, GGML_TYPE_F32, 5, 5);
+        return ggml_tri(c, x, GGML_TRI_TYPE_LOWER_DIAG);
+    });
+    run(ggml_reglu);
+    run(ggml_geglu_erf);
+    run([](auto * c, auto * x) { return ggml_rms_norm(c, x, 1e-5f); });
+    run([](auto * c, auto * x) { return ggml_rms_norm(c, ggml_transpose(c, x), 1e-5f); });
+    run(ggml_sqrt);
+    run(ggml_sum_rows);
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_3d(c, GGML_TYPE_F32, 12, 3, 4);
+        return ggml_rope(c, x, ggml_new_tensor_1d(c, GGML_TYPE_I32, 4), 12, GGML_ROPE_TYPE_NORMAL);
+    });
+    for (bool change_positions : { false, true }) {
+        run([&](auto * c, auto *& x) {
+            auto * query = ggml_new_tensor_3d(c, GGML_TYPE_F32, 12, 3, 4);
+            auto * positions = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4);
+            auto * factors = ggml_new_tensor_1d(c, GGML_TYPE_F32, 6);
+            x = change_positions ? positions : factors;
+            return ggml_rope_ext(c, query, positions, factors, 12, GGML_ROPE_TYPE_NEOX,
+                                 2048, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        });
+    }
+    run(ggml_dup);
+    run([](auto * c, auto * x) { return ggml_scale(c, x, 1.5f); });
+    run([](auto * c, auto * x) { return ggml_scale_bias(c, x, 1.25f, -0.5f); });
+    run([](auto * c, auto * x) { return ggml_repeat_back(c, x, ggml_new_tensor_2d(c, GGML_TYPE_F32, 4, 3)); });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_3d(c, GGML_TYPE_F32, 4, 3, 4);
+        return ggml_group_norm(c, x, 2, 1e-5f);
+    });
+    run([](auto * c, auto * x) { return ggml_pool_1d(c, x, GGML_OP_POOL_MAX, 2, 2, 0); });
+    run([](auto * c, auto * x) { return ggml_pool_2d(c, x, GGML_OP_POOL_AVG, 2, 2, 1, 1, 0, 0); });
+    run([](auto * c, auto * x) {
+        return ggml_acc(c, x, ggml_new_tensor_2d(c, GGML_TYPE_F32, 3, 2), x->nb[1], x->nb[2], x->nb[3], 4);
+    });
+    run([](auto * c, auto * x) {
+        return ggml_set(c, x, ggml_new_tensor_2d(c, GGML_TYPE_F32, 3, 2), x->nb[1], x->nb[2], x->nb[3], 4);
+    });
+    run(ggml_argmax);
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_1d(c, GGML_TYPE_F32, 4);
+        return ggml_timestep_embedding(c, x, 8, 10000);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_4d(c, GGML_TYPE_F32, 3, 5, 4, 1);
+        return ggml_win_part(c, x, 3);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_4d(c, GGML_TYPE_F32, 2, 2, 2, 4);
+        return ggml_win_unpart(c, x, 3, 3, 2);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_2d(c, GGML_TYPE_F16, 8, 5);
+        return ggml_get_rel_pos(c, x, 3, 3);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_4d(c, GGML_TYPE_F32, 9, 6, 2, 2);
+        auto * w = ggml_new_tensor_4d(c, GGML_TYPE_F32, 3, 2, 3, 2);
+        return ggml_add_rel_pos(c, x, w, ggml_dup_tensor(c, w));
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, 2);
+        return ggml_count_equal(c, x, ggml_dup_tensor(c, x));
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_2d(c, GGML_TYPE_F32, 12, 7);
+        return ggml_col2im_1d(c, x, 2, 3, 1);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_4d(c, GGML_TYPE_F32, 5, 4, 2, 1);
+        auto * kernel = ggml_new_tensor_4d(c, GGML_TYPE_F32, 3, 2, 2, 1);
+        return ggml_im2col(c, kernel, x, 1, 1, 0, 0, 1, 1, true, GGML_TYPE_F32);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_4d(c, GGML_TYPE_F32, 6, 5, 4, 2);
+        auto * kernel = ggml_new_tensor_4d(c, GGML_TYPE_F32, 3, 2, 2, 2);
+        return ggml_im2col_3d(c, kernel, x, 2, 1, 1, 1, 1, 0, 0, 1, 1, 1, GGML_TYPE_F32);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_3d(c, GGML_TYPE_F32, 8, 3, 2);
+        return ggml_add_id(c, x, ggml_new_tensor_2d(c, GGML_TYPE_F32, 8, 4), ggml_new_tensor_2d(c, GGML_TYPE_I32, 3, 2));
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_3d(c, GGML_TYPE_F32, 8, 3, 2);
+        return ggml_dsv4_hc_pre_gated(c, x, ggml_dup_tensor(c, x), 1.f / 3.f);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_2d(c, GGML_TYPE_F32, 24, 3);
+        return ggml_dsv4_hc_comb(c, x, ggml_new_tensor_1d(c, GGML_TYPE_F32, 3),
+                ggml_new_tensor_1d(c, GGML_TYPE_F32, 24), 1e-6f, 1);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_2d(c, GGML_TYPE_F32, 8, 2);
+        auto * residual = ggml_new_tensor_3d(c, GGML_TYPE_F32, 8, 3, 2);
+        auto * post = ggml_new_tensor_2d(c, GGML_TYPE_F32, 3, 2);
+        return ggml_dsv4_hc_post(c, x, residual, post, ggml_new_tensor_3d(c, GGML_TYPE_F32, 3, 3, 2));
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_1d(c, GGML_TYPE_F32, 8);
+        return ggml_top_k_mask(c, x, ggml_new_tensor_2d(c, GGML_TYPE_I32, 3, 2), nullptr, nullptr, nullptr);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_4d(c, GGML_TYPE_F32, 33, 4, 3, 4);
+        auto * key = ggml_new_tensor_4d(c, GGML_TYPE_F32, 33, 1, 7, 4);
+        auto * weight = ggml_new_tensor_4d(c, GGML_TYPE_F32, 4, 3, 1, 4);
+        auto * mask = ggml_new_tensor_4d(c, GGML_TYPE_F16, 7, 3, 1, 2);
+        return ggml_lightning_indexer(c, x, key, weight, mask);
+    });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_4d(c, GGML_TYPE_F32, 2, 1, 1, 1);
+        auto * state = ggml_new_tensor_4d(c, GGML_TYPE_F32, 4, 2, 1, 1);
+        auto * dt = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, 1, 1);
+        auto * decay = ggml_new_tensor_2d(c, GGML_TYPE_F32, 4, 1);
+        auto * b = ggml_new_tensor_4d(c, GGML_TYPE_F32, 4, 1, 1, 1);
+        auto * ids = ggml_new_tensor_1d(c, GGML_TYPE_I32, 1);
+        return ggml_ssm_scan(c, state, x, dt, decay, b, ggml_dup_tensor(c, b), ids, 1);
+    });
+    for (auto op : { GGML_OP_GATED_LINEAR_ATTN, GGML_OP_RWKV_WKV6, GGML_OP_RWKV_WKV7 }) {
+        run([op](auto * c, auto *& x) {
+            x = ggml_new_tensor_3d(c, GGML_TYPE_F32, 64, 2, 1);
+            auto * state = ggml_new_tensor_2d(c, GGML_TYPE_F32, 64 * 64 * 2, 1);
+            auto * k = ggml_dup_tensor(c, x);
+            auto * v = ggml_dup_tensor(c, x);
+            auto * gate = ggml_dup_tensor(c, x);
+            if (op == GGML_OP_GATED_LINEAR_ATTN) {
+                return ggml_gated_linear_attn(c, x, k, v, gate, state, 0.125f);
+            }
+            if (op == GGML_OP_RWKV_WKV6) {
+                return ggml_rwkv_wkv6(c, x, k, v, ggml_new_tensor_2d(c, GGML_TYPE_F32, 64, 2), gate, state);
+            }
+            return ggml_rwkv_wkv7(c, x, k, v, gate, ggml_dup_tensor(c, x), ggml_dup_tensor(c, x), state);
+        });
+    }
     for (auto op : { GGML_UNARY_OP_ABS, GGML_UNARY_OP_NEG, GGML_UNARY_OP_SGN, GGML_UNARY_OP_EXP,
             GGML_UNARY_OP_EXPM1, GGML_UNARY_OP_FLOOR, GGML_UNARY_OP_CEIL, GGML_UNARY_OP_TRUNC,
             GGML_UNARY_OP_ELU, GGML_UNARY_OP_GELU, GGML_UNARY_OP_GELU_ERF, GGML_UNARY_OP_HARDSIGMOID,
@@ -381,6 +680,8 @@ int main() {
     }
     run([](auto * c, auto * x) { return ggml_sub(c, x, ggml_dup_tensor(c, x)); });
     run([](auto * c, auto * x) { return ggml_div(c, x, ggml_dup_tensor(c, x)); });
+    run([](auto * c, auto * x) { return ggml_add(c, x, ggml_dup_tensor(c, x)); });
+    run([](auto * c, auto * x) { return ggml_mul(c, x, ggml_dup_tensor(c, x)); });
     run(ggml_sqr);
     run(ggml_sin);
     run(ggml_cos);
@@ -388,10 +689,21 @@ int main() {
     run([](auto * c, auto * x) { return ggml_clamp(c, x, -0.5f, 0.5f); });
     run([](auto * c, auto * x) { return ggml_leaky_relu(c, x, 0.25f, false); });
     run(ggml_swiglu);
+    run(ggml_step);
+    run(ggml_round);
+    run(ggml_gelu_quick);
+    run([](auto * c, auto * x) { return ggml_xielu(c, x, 4.0f, 20.0f, 0.5f, 1e-7f); });
+    run(ggml_geglu);
+    run(ggml_geglu_quick);
+    run([](auto * c, auto * x) { return ggml_swiglu_oai(c, x, nullptr, 1.702f, 7.0f); });
+    run([](auto * c, auto * x) { return ggml_swiglu_clamp(c, x, nullptr, 7.0f); });
     run(ggml_mean);
     run(ggml_sum);
     run([](auto * c, auto * x) { return ggml_argsort(c, x, GGML_SORT_ORDER_DESC); });
     run([](auto * c, auto * x) { return ggml_l2_norm(c, x, 1e-6f); });
+    run([](auto * c, auto * x) { return ggml_l2_norm(c, ggml_transpose(c, x), 1e-6f); });
+    run([](auto * c, auto * x) { return ggml_norm(c, ggml_transpose(c, x), 1e-5f); });
+    run([](auto * c, auto * x) { return ggml_top_k(c, x, 3); });
     run(ggml_soft_max);
     run([](auto * c, auto * x) { return ggml_cont(c, ggml_transpose(c, x)); });
     run([](auto * c, auto * x) { return ggml_fill(c, x, 2.5f); });
@@ -420,6 +732,11 @@ int main() {
         x = ggml_new_tensor_2d(c, GGML_TYPE_F32, 5, 4);
         return ggml_out_prod(c, ggml_new_tensor_2d(c, GGML_TYPE_Q4_0, 32, 4), x);
     });
+    run([](auto * c, auto *& x) {
+        x = ggml_new_tensor_2d(c, GGML_TYPE_F32, 40, 5);
+        return ggml_mul_mat(c, ggml_new_tensor_2d(c, GGML_TYPE_F32, 32, 16),
+                ggml_view_2d(c, x, 32, 5, x->nb[1], 0));
+    });
     for (auto type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         run([type](auto * c, auto *& x) {
             x = ggml_new_tensor_4d(c, GGML_TYPE_F32, 16, 4, 2, 2);
@@ -434,6 +751,8 @@ int main() {
     }
     test_temporary_reuse();
     test_matching(backend.get());
+    test_source_binding(backend.get());
+    test_normalization_chain(backend.get(), eager.get());
     test_mixed_graph(backend.get());
     test_roll_reuse(backend.get());
     return 0;

@@ -112,15 +112,20 @@ static bool test_rope(ggml_backend_t backend, ggml_backend_t cpu, ggml_backend_d
         }
         auto & ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
         const auto status = ggml_backend_graph_compute_async(backend, actual.graph);
-        int rotations = 0;
-        for (const auto & pending : ctx.inflight) {
-            const auto * op = std::get_if<std::unique_ptr<allspark::aclib::RopeOp>>(&pending->op);
-            if (op && *op) {
-                ++rotations;
-            }
+        const auto rotations = [](const auto & tasks) {
+            return std::count_if(tasks.begin(), tasks.end(), [](const auto & pending) {
+                const auto * op = std::get_if<std::unique_ptr<allspark::aclib::RopeOp>>(&pending->op);
+                return op && *op;
+            });
+        };
+        auto count = rotations(ctx.inflight);
+#ifdef GGML_ALLSPARK_USE_GRAPH
+        for (const auto & resources : ctx.inflight_graphs) {
+            count += rotations(resources->ops);
         }
+#endif
         ggml_backend_synchronize(backend);
-        if (status != GGML_STATUS_SUCCESS || rotations != 1 || !ctx.inflight.empty() ||
+        if (status != GGML_STATUS_SUCCESS || count != 1 || !ctx.inflight.empty() || !ctx.inflight_graphs.empty() ||
             ggml_backend_graph_compute(cpu, reference.graph) != GGML_STATUS_SUCCESS) {
             fprintf(stderr, "ROPE graph compute failed\n");
             return false;

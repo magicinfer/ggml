@@ -24,6 +24,7 @@
 #endif
 
 #include <array>
+#include <cstring>
 #include <iosfwd>
 #include <memory>
 #include <variant>
@@ -271,14 +272,20 @@ private:
  * @brief Owns an ACLIB operator, descriptors and host transfer data until stream completion.
  */
 struct ggml_allspark_inflight_op {
-    /** @brief Checks the actual ACLIB operation and its validated VA layouts. */
+    /**
+     * @brief Checks whether this task can use a mapped workspace.
+     *
+     * @return True for a validated ACLIB operation and layout.
+     */
     bool supports_vmm() const;
 
     std::array<uint8_t, 2 * sizeof(float)> host_data{};
     allspark::aclib::Tensors_ptr inputs;
     allspark::aclib::Tensors_ptr outputs;
     std::vector<int64_t> host_indices;
-    void * device_indices = nullptr;
+    const void * host_constants = nullptr;
+    void * device_constants = nullptr;
+    size_t constant_bytes = 0;
     std::shared_ptr<void> host_buffer;
     allspark::aclib::MixedInputs mixed_inputs;
     allspark::aclib::Scalars scalars;
@@ -360,12 +367,12 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::XieluOp>> op;
 
     /**
-     * @brief Uploads optional index data immediately before the consuming task.
+     * @brief Uploads immutable host constants immediately before the consuming task.
      *
      * @param ctx Backend owning the stream used for execution or capture.
      * @return True if the transfer succeeded or no upload was needed.
      */
-    bool upload_indices(ggml_backend_allspark_context & ctx) const;
+    bool upload_constants(ggml_backend_allspark_context & ctx) const;
 
     /**
      * @brief Queries scratch storage before execution or capture.
@@ -401,6 +408,11 @@ struct ggml_allspark_inflight_op {
 bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
         std::unique_ptr<ggml_allspark_inflight_op> pending);
 
+struct ggml_allspark_rope_inputs {
+    std::vector<int32_t> positions;
+    std::vector<float> factors;
+};
+
 #ifdef GGML_ALLSPARK_USE_GRAPH
 struct ggml_allspark_pool_alloc;
 
@@ -414,8 +426,9 @@ struct ggml_allspark_graph_binding {
 struct ggml_allspark_graph_node {
     ggml_op op;
     ggml_allspark_binary_route route;
+    std::shared_ptr<const ggml_allspark_rope_inputs> rope_inputs;
     std::array<int32_t, GGML_MAX_OP_PARAMS / sizeof(int32_t)> params;
-    std::array<ggml_allspark_graph_binding, 4> bindings; // dst and up to three sources
+    std::array<ggml_allspark_graph_binding, GGML_MAX_SRC + 1> bindings; // dst followed by sources
 };
 
 // Only the executable node properties survive capture.
@@ -428,6 +441,14 @@ struct ggml_allspark_graph_request_node {
 struct ggml_allspark_graph_resources {
     ggml_allspark_pool & pool;
     std::vector<std::unique_ptr<ggml_allspark_inflight_op>> ops;
+    // Keep device copies at their original position between ACLIB tasks.
+    struct device_copy {
+        size_t before;
+        void * dst;
+        const void * src;
+        size_t bytes;
+    };
+    std::vector<device_copy> copies;
     std::vector<ggml_allspark_allocation *> blocks;
     rtGraph_t graph = nullptr;
     rtGraphExec_t exec = nullptr;
@@ -492,6 +513,16 @@ struct ggml_allspark_graph {
             if (a.op != b.op || a.route != b.route || a.params != b.params) {
                 return false;
             }
+            // Only uninterrupted launches can reuse the previous host snapshot.
+            if (b.rope_inputs) {
+                const auto & factors = b.rope_inputs->factors;
+                if (!a.rope_inputs || a.rope_inputs->positions != b.rope_inputs->positions ||
+                    a.rope_inputs->factors.size() != factors.size() ||
+                    (!factors.empty() && std::memcmp(a.rope_inputs->factors.data(), factors.data(),
+                                                    factors.size() * sizeof(float)) != 0)) {
+                    return false;
+                }
+            }
             for (size_t j = 0; j < a.bindings.size(); ++j) {
                 const auto & x = a.bindings[j];
                 const auto & y = b.bindings[j];
@@ -508,7 +539,7 @@ struct ggml_allspark_graph_cache {
     size_t capacity;
     int incompatible_node = -1;
     bool launch_failed = false;
-    bool indices_valid = false; // Only for uninterrupted replay of the same pending graph.
+    bool inputs_valid = false; // Only for uninterrupted replay of the same pending graph.
     ggml_allspark_graph_resources * preparing = nullptr;
     std::list<ggml_allspark_graph> lru;
     std::vector<ggml_allspark_graph_request_node> scratch;
@@ -586,6 +617,16 @@ struct ggml_backend_allspark_context {
     /** @brief Marks the stream busy even if a transfer only partially submits. */
     rtError_t copy_async(void * dst, const void * src, size_t size, rtMemcpyKind kind, rtStream_t target) {
         GGML_ASSERT(target == stream);
+#ifdef GGML_ALLSPARK_USE_GRAPH
+        if (graph_cache && graph_cache->preparing) {
+            if (kind != rtMemcpyDeviceToDevice) {
+                return rtErrorInvalidValue;
+            }
+            auto & resources = *graph_cache->preparing;
+            resources.copies.push_back({ resources.ops.size(), dst, src, size });
+            return rtSuccess;
+        }
+#endif
         pool.vmm.idle = false;
         return memcpy_async(dst, src, size, kind, target);
     }

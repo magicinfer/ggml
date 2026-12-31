@@ -633,9 +633,11 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  *
  * @param ctx The backend context owning the execution stream.
  * @param dst The destination tensor of the operation.
+ * @param rope_inputs Host snapshot used to prepare a captured RoPE node.
  * @return True on successful submission, false otherwise.
  */
-static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
+        const ggml_allspark_rope_inputs * rope_inputs = nullptr) {
     switch (dst->op) {
         case GGML_OP_WIN_UNPART:
             return ggml_allspark_win_unpart(ctx, dst);
@@ -676,7 +678,7 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
         case GGML_OP_ROLL:
             return ggml_allspark_roll(ctx, dst);
         case GGML_OP_ROPE:
-            return ggml_allspark_rope(ctx, dst);
+            return ggml_allspark_rope(ctx, dst, rope_inputs);
         case GGML_OP_WIN_PART:
             return ggml_allspark_win_part(ctx, dst);
         case GGML_OP_CUMSUM:
@@ -951,7 +953,7 @@ static void ggml_allspark_graph_prune(ggml_allspark_graph_cache & cache) {
  */
 void ggml_allspark_graph_cache::complete(ggml_backend_allspark_context & ctx) {
     launch_failed = false;
-    indices_valid = false;
+    inputs_valid = false;
     for (auto & resources : ctx.inflight_graphs) {
         resources->pending = false;
     }
@@ -970,7 +972,22 @@ void ggml_allspark_graph_cache::complete(ggml_backend_allspark_context & ctx) {
  * @return True if the selected implementation supports capture.
  */
 static bool ggml_allspark_graph_compatible(const ggml_tensor * dst, ggml_allspark_binary_route route) {
-    const int sources = dst->op == GGML_OP_SET_ROWS ? 3 : 2;
+    int sources = 2;
+    switch (dst->op) {
+        case GGML_OP_ADD_ID:
+        case GGML_OP_ADD_REL_POS:
+        case GGML_OP_DSV4_HC_COMB:
+        case GGML_OP_ROPE:
+        case GGML_OP_SET_ROWS:          sources = 3; break;
+        case GGML_OP_DSV4_HC_POST:
+        case GGML_OP_LIGHTNING_INDEXER: sources = 4; break;
+        case GGML_OP_GATED_LINEAR_ATTN:
+        case GGML_OP_TOP_K_MASK:        sources = 5; break;
+        case GGML_OP_RWKV_WKV6:         sources = 6; break;
+        case GGML_OP_SSM_SCAN:
+        case GGML_OP_RWKV_WKV7:         sources = 7; break;
+        default: break;
+    }
     if (std::any_of(dst->src + sources, dst->src + GGML_MAX_SRC, [](const auto * src) { return src != nullptr; })) {
         return false;
     }
@@ -980,9 +997,7 @@ static bool ggml_allspark_graph_compatible(const ggml_tensor * dst, ggml_allspar
             return route != GGML_ALLSPARK_BINARY_STAGED && route != GGML_ALLSPARK_BINARY_SNAPSHOT &&
                    ggml_allspark_dense_f32_binary(dst);
         case GGML_OP_GLU:
-            // Runtime reports kernel parameter copy errors for these GLU variants.
-            if (ggml_get_glu_op(dst) == GGML_GLU_OP_REGLU || ggml_get_glu_op(dst) == GGML_GLU_OP_GEGLU_ERF ||
-                !ggml_allspark_supports_glu(dst, true)) {
+            if (!ggml_allspark_supports_glu(dst, true)) {
                 return false;
             }
             break;
@@ -992,6 +1007,48 @@ static bool ggml_allspark_graph_compatible(const ggml_tensor * dst, ggml_allspar
                 return false;
             }
             break;
+        case GGML_OP_TOP_K:
+            // The ACLIB task flattens the input rows and needs a values buffer.
+            if (!dst->ne[0] || !ggml_is_contiguous(dst->src[0])) {
+                return false;
+            }
+            break;
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_ROPE:
+        case GGML_OP_SQRT:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_GROUP_NORM:
+        case GGML_OP_REPEAT_BACK:
+        case GGML_OP_DUP:
+        case GGML_OP_SCALE:
+        case GGML_OP_SET:
+        case GGML_OP_ACC:
+        case GGML_OP_POOL_1D:
+        case GGML_OP_POOL_2D:
+        case GGML_OP_TIMESTEP_EMBEDDING:
+        case GGML_OP_WIN_PART:
+        case GGML_OP_WIN_UNPART:
+        case GGML_OP_COUNT_EQUAL:
+        case GGML_OP_GET_REL_POS:
+        case GGML_OP_COL2IM_1D:
+        case GGML_OP_IM2COL:
+        case GGML_OP_IM2COL_3D:
+        case GGML_OP_DSV4_HC_PRE:
+        case GGML_OP_ADD_ID:
+        case GGML_OP_ADD_REL_POS:
+        case GGML_OP_DSV4_HC_COMB:
+        case GGML_OP_DSV4_HC_POST:
+        case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_GATED_LINEAR_ATTN:
+        case GGML_OP_TOP_K_MASK:
+        case GGML_OP_RWKV_WKV6:
+        case GGML_OP_SSM_SCAN:
+        case GGML_OP_RWKV_WKV7:
+        case GGML_OP_ARGMAX:
+        case GGML_OP_ARANGE:
+        case GGML_OP_DIAG:
+        case GGML_OP_TRI:
+        case GGML_OP_NORM:
         case GGML_OP_UNARY:
         case GGML_OP_SQR:
         case GGML_OP_SIN:
@@ -1063,7 +1120,11 @@ static bool ggml_allspark_graph_compatible(const ggml_tensor * dst, ggml_allspar
         return false;
     }
     const size_t bytes = ggml_nbytes(dst);
-    for (const auto * src : { dst->src[0], dst->src[1] }) {
+    for (int i = 0; i < sources; ++i) {
+        const auto * src = dst->src[i];
+        if (dst->op == GGML_OP_SET_ROWS && i == 2) {
+            continue; // The target alias was checked above.
+        }
         if (src && (ggml_is_empty(src) || ggml_allspark_ranges_overlap(dst->data, bytes, src->data, ggml_nbytes(src)))) {
             return false;
         }
@@ -1128,7 +1189,8 @@ static ggml_status ggml_allspark_graph_prepare(ggml_backend_allspark_context & c
     resources.ops.reserve(nodes.size());
     for (const auto & node : nodes) {
         auto * dst = graph->nodes[node.index];
-        for (const auto * t : { dst, dst->src[0], dst->src[1], dst->src[2] }) {
+        for (int i = -1; i < GGML_MAX_SRC; ++i) {
+            const auto * t = i < 0 ? dst : dst->src[i];
             if (t && buffers.insert(t->buffer).second) {
                 entry.dependencies.push_back(ggml_allspark_buffer_token(t));
             }
@@ -1141,7 +1203,7 @@ static ggml_status ggml_allspark_graph_prepare(ggml_backend_allspark_context & c
             ggml_allspark_graph_cache & cache;
             ~reset_preparation() { cache.preparing = nullptr; }
         } reset{cache};
-        if (!ggml_allspark_compute_forward(ctx, dst) || resources.ops.size() == start) {
+        if (!ggml_allspark_compute_forward(ctx, dst, node.key.rope_inputs.get()) || resources.ops.size() == start) {
             return GGML_STATUS_FAILED;
         }
     }
@@ -1209,9 +1271,21 @@ bool ggml_allspark_graph_capture(ggml_backend_allspark_context & ctx, ggml_allsp
     }
     bool recorded = true;
     try {
-        for (size_t i = 0; i < entry.ops.size(); ++i) {
+        auto copy = entry.copies.begin();
+        for (size_t i = 0; i <= entry.ops.size(); ++i) {
+            while (copy != entry.copies.end() && copy->before == i) {
+                if (!ggml_allspark_check(ctx.copy_async(copy->dst, copy->src, copy->bytes,
+                        rtMemcpyDeviceToDevice, ctx.stream), "graph device copy", ctx.device)) {
+                    recorded = false;
+                    break;
+                }
+                ++copy;
+            }
+            if (!recorded || i == entry.ops.size()) {
+                break;
+            }
             const auto & task = *entry.ops[i];
-            if (!task.upload_indices(ctx)) {
+            if (!task.upload_constants(ctx)) {
                 recorded = false;
                 break;
             }
@@ -1286,8 +1360,8 @@ bool ggml_allspark_graph_launch(ggml_backend_allspark_context & ctx, ggml_allspa
 static std::optional<ggml_status> ggml_allspark_try_graph(ggml_backend_allspark_context & ctx, ggml_cgraph * graph) {
     auto & cache = *ctx.graph_cache;
     GGML_ASSERT(ctx.stream == ctx.aclib.stream && ctx.stream == ctx.pool.stream && ctx.device == ctx.pool.device);
-    const bool uninterrupted = cache.indices_valid;
-    cache.indices_valid = false;
+    const bool uninterrupted = cache.inputs_valid;
+    cache.inputs_valid = false;
     if (cache.incompatible_node >= 0) {
         return std::nullopt;
     }
@@ -1297,22 +1371,36 @@ static std::optional<ggml_status> ggml_allspark_try_graph(ggml_backend_allspark_
     try {
         ggml_allspark_graph_prune(cache);
         // A pending launch owns its inputs until synchronization. Reuse the
-        // index checks only across consecutive launches with no intervening writes.
+        // host input checks only across consecutive launches with no intervening writes.
         const bool repeat = uninterrupted && !cache.lru.empty() && cache.lru.front().resources->pending &&
             cache.lru.front().matches(cache.scratch);
         if (!repeat) {
-            for (const auto & request : cache.scratch) {
-                if (request.key.op != GGML_OP_GET_ROWS && request.key.op != GGML_OP_SET_ROWS) {
+            for (auto & request : cache.scratch) {
+                const bool rope = request.key.op == GGML_OP_ROPE;
+                if (!rope && request.key.op != GGML_OP_GET_ROWS && request.key.op != GGML_OP_SET_ROWS) {
                     continue;
                 }
                 const auto * node = graph->nodes[request.index];
-                const auto * ids = node->src[1];
-                // Computed or recycled indices require validation at the node itself.
-                for (const auto & writer : cache.scratch) {
-                    const auto * out = graph->nodes[writer.index];
-                    if (ggml_allspark_ranges_overlap(ids->data, ggml_nbytes(ids), out->data, ggml_nbytes(out))) {
+                // Computed or recycled host inputs can only be read at the node itself.
+                for (int i = 1; i <= (rope && node->src[2] ? 2 : 1); ++i) {
+                    const auto * input = node->src[i];
+                    for (const auto & writer : cache.scratch) {
+                        const auto * out = graph->nodes[writer.index];
+                        if (ggml_allspark_ranges_overlap(input->data, ggml_nbytes(input), out->data, ggml_nbytes(out))) {
+                            return std::nullopt;
+                        }
+                    }
+                }
+                if (rope) {
+                    ggml_allspark_rope_plan plan;
+                    if (!ggml_allspark_prepare_rope(node, plan)) {
                         return std::nullopt;
                     }
+                    request.key.rope_inputs = ggml_allspark_read_rope_inputs(ctx, node, plan);
+                    if (!request.key.rope_inputs) {
+                        return GGML_STATUS_FAILED;
+                    }
+                    continue;
                 }
                 bool ordered;
                 if (!ggml_allspark_validate_rows(ctx, node, &ordered)) {
@@ -1369,7 +1457,7 @@ static std::optional<ggml_status> ggml_allspark_try_graph(ggml_backend_allspark_
         if (!ggml_allspark_graph_launch(ctx, candidate.front(), borrow)) {
             return GGML_STATUS_FAILED;
         }
-        cache.indices_valid = true;
+        cache.inputs_valid = true;
         cache.lru.splice(cache.lru.begin(), candidate);
         if (cache.lru.size() > cache.capacity) {
             cache.lru.pop_back();
@@ -1986,7 +2074,7 @@ static void ggml_allspark_submit_copy(ggml_backend_allspark_context & ctx, void 
         size_t size, rtMemcpyKind kind, const char * operation) {
 #ifdef GGML_ALLSPARK_USE_GRAPH
     if (ctx.graph_cache && kind != rtMemcpyDeviceToHost) {
-        ctx.graph_cache->indices_valid = false;
+        ctx.graph_cache->inputs_valid = false;
     }
 #endif
     if (!ggml_allspark_check(rtSetDevice(ctx.device), "rtSetDevice", ctx.device) ||

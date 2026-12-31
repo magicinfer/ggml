@@ -361,14 +361,29 @@ bool ggml_allspark_roll(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
  */
 bool ggml_allspark_supports_rope(const ggml_tensor * dst);
 
+struct ggml_allspark_rope_plan;
+
+/**
+ * @brief Reads positions and optional frequency factors in stream order.
+ *
+ * @param ctx Backend retaining transfers even on partial submission failure.
+ * @param dst Forward node with device-resident inputs.
+ * @param plan Validated metadata and byte spans.
+ * @return Immutable host snapshot or null on transfer failure.
+ */
+std::shared_ptr<const ggml_allspark_rope_inputs> ggml_allspark_read_rope_inputs(
+        ggml_backend_allspark_context & ctx, const ggml_tensor * dst, const ggml_allspark_rope_plan & plan);
+
 /**
  * @brief Rotates one Q or K tensor using token-specific coefficients.
  *
  * @param ctx Backend owning the stream, transfers and temporary storage.
  * @param dst Forward node with F32, F16 or BF16 input and matching output.
+ * @param inputs Validated graph snapshot or null to read current inputs.
  * @return True on submission. Completion requires stream synchronization.
  */
-bool ggml_allspark_rope(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+bool ggml_allspark_rope(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
+        const ggml_allspark_rope_inputs * inputs = nullptr);
 
 /**
  * @brief Checks a row-wise cumulative sum node for ACLIB submission.
