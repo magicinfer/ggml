@@ -2,7 +2,6 @@
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
-#include "vmm.h"
 
 #include <op_api.h>
 
@@ -98,6 +97,26 @@ struct ggml_allspark_allocation {
      * @return True if no borrower or graph retains the allocation.
      */
     bool reclaimable() const { return !used && !graph_refs; }
+};
+
+// Keep Runtime block types private to the backend implementation.
+struct ggml_allspark_vmm_provider {
+    enum result {
+        VMM_APPENDED,
+        VMM_UNAVAILABLE,
+        VMM_UNCERTAIN,
+    };
+
+    virtual ~ggml_allspark_vmm_provider() = default;
+
+    /** @brief Reserves and verifies a single segment on the owning stream. */
+    virtual void * reserve(size_t bytes, void * stream) = 0;
+
+    /** @brief Retains one physical block before attempting to append it. */
+    virtual result append() = 0;
+
+    /** @brief Destroys the segment group before returning any physical blocks. */
+    virtual bool release() = 0;
 };
 
 // This record never enters the ordinary pool's best-fit list. Its virtual

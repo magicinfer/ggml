@@ -3,16 +3,24 @@
 #include "allspark_ops.h"
 #include "op_tensor.h"
 
+#ifdef GGML_ALLSPARK_USE_VMM
+#include <internal/include/art/blockPool.h>
+
+#include <list>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -36,6 +44,460 @@ bool ggml_allspark_check(rtError_t status, const char * function, int device) {
         return false;
     }
     return true;
+}
+
+// VMM workspace
+
+#ifdef GGML_ALLSPARK_USE_VMM
+static_assert(BLOCK_SIZE == GGML_ALLSPARK_WORKSPACE_ALIGNMENT, "AllSpark VMM requires 2 MiB physical blocks");
+
+namespace {
+
+struct ggml_allspark_vmm_runtime final : ggml_allspark_vmm_provider {
+    BlockPoolMngr * pool;
+    rtVASegmentGroup_t group = nullptr;
+    std::list<Block *> blocks;
+    void * base = nullptr;
+
+    explicit ggml_allspark_vmm_runtime(BlockPoolMngr * pool) : pool(pool) {}
+
+    /** @brief Checks the exact segment extent before exposing its address. */
+    void * reserve(size_t bytes, void * stream) override {
+        rtVASegmentGroupInfo_t info{};
+        if (rtAllocVASegmentGroup(&group, 1, bytes, stream) != rtSuccess || !group ||
+            rtGetVASegmentGroupInfo(group, &info) != rtSuccess || info.num_segments != 1 ||
+            info.segment_size != bytes || rtGetVASegmentGroupAddress(group, 0, &base) != rtSuccess) {
+            return nullptr;
+        }
+        return base;
+    }
+
+    /** @brief Keeps even a partially mapped block until the group has been destroyed. */
+    result append() override {
+        auto fresh = pool->AllocBlocks(1, PhysicalMemory, Strict, 0);
+        fresh.remove(nullptr);
+        if (fresh.empty()) {
+            return VMM_UNAVAILABLE;
+        }
+        Block * block = fresh.front();
+        const bool valid = fresh.size() == 1;
+        blocks.splice(blocks.end(), fresh);
+        void * current = nullptr;
+        if (!valid || rtRemapVASegmentGroup(group, &block, RT_VA_REMAP_APPEND) != rtSuccess ||
+            rtGetVASegmentGroupAddress(group, 0, &current) != rtSuccess || current != base) {
+            return VMM_UNCERTAIN;
+        }
+        return VMM_APPENDED;
+    }
+
+    /** @brief Releases the group as a unit, retaining ownership on failure. */
+    bool release() override {
+        if (group && rtFreeVASegmentGroup(&group) != rtSuccess) {
+            return false;
+        }
+        group = nullptr;
+        if (!blocks.empty() && !pool->FreeBlocks(blocks)) {
+            return false;
+        }
+        blocks.clear();
+        base = nullptr;
+        return true;
+    }
+};
+
+} // namespace
+#endif // GGML_ALLSPARK_USE_VMM
+
+/**
+ * @brief Restricts physical allocation to the validated cluster group.
+ * @return The Runtime adapter, or null if group zero cannot be confirmed.
+ */
+static std::unique_ptr<ggml_allspark_vmm_provider> ggml_allspark_vmm_create() {
+#ifdef GGML_ALLSPARK_USE_VMM
+    rtContext_t context = nullptr;
+    int cluster = -1;
+    if (rtCtxGetCurrent(&context) != rtSuccess || !context ||
+        rtCtxGetClusterGroupId(context, &cluster) != rtSuccess || cluster != 0) {
+        return nullptr;
+    }
+    auto * pool = GetBlockPoolMngr();
+    return pool ? std::make_unique<ggml_allspark_vmm_runtime>(pool) : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+// Serialize backend registration with growth. Replaying an existing mapping
+// requires neither this lock nor any call into the physical allocator.
+static std::mutex vmm_mutex;
+static size_t backend_count = 0;
+
+ggml_allspark_vmm_workspace::~ggml_allspark_vmm_workspace() {
+    if (registered) {
+        std::lock_guard<std::mutex> lock(vmm_mutex);
+        --backend_count;
+    }
+}
+
+/**
+ * @brief Registers all backends, including those using only the ordinary pool.
+ * @param device Selected Runtime device.
+ * @return False for invalid settings or missing mandatory support.
+ */
+bool ggml_allspark_vmm_workspace::init(int device) {
+    {
+        std::lock_guard<std::mutex> lock(vmm_mutex);
+        GGML_ASSERT(!registered);
+        ++backend_count;
+        registered = true;
+    }
+    const char * mode = std::getenv("GGML_ALLSPARK_VMM");
+    if (!mode || !std::strcmp(mode, "off")) {
+        return true;
+    }
+    required = !std::strcmp(mode, "on");
+    if (!required && std::strcmp(mode, "auto")) {
+        GGML_LOG_ERROR("AllSpark: GGML_ALLSPARK_VMM must be off, auto or on\n");
+        return false;
+    }
+    if (const char * value = std::getenv("GGML_ALLSPARK_VMM_RESERVE_MIB")) {
+        constexpr size_t mib = 1024 * 1024;
+        size_t count = 0;
+        const char * end = value + std::strlen(value);
+        const auto parsed = std::from_chars(value, end, count);
+        if (parsed.ec != std::errc() || parsed.ptr != end || !count || count > SIZE_MAX / mib ||
+            count * mib % GGML_ALLSPARK_WORKSPACE_ALIGNMENT) {
+            GGML_LOG_ERROR("AllSpark: invalid GGML_ALLSPARK_VMM_RESERVE_MIB\n");
+            return false;
+        }
+        limit = count * mib;
+    }
+    if (device == 0) {
+        provider = ggml_allspark_vmm_create();
+    }
+    if (!provider && required) {
+        GGML_LOG_ERROR("AllSpark: VMM requires a compatible Runtime block provider and cluster group zero\n");
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Borrows the mapped prefix or appends whole physical blocks at idle.
+ * @param bytes Nonzero workspace requirement before alignment.
+ * @param stream Owning stream used for the initial reservation.
+ * @return Whether to bind the slot, use ordinary storage or stop submission.
+ */
+ggml_allspark_vmm_workspace::result ggml_allspark_vmm_workspace::borrow(size_t bytes, rtStream_t stream) {
+    constexpr size_t page = GGML_ALLSPARK_WORKSPACE_ALIGNMENT;
+    if (!provider || !bytes || bytes > limit || bytes > SIZE_MAX - (page - 1) || slot.used) {
+        return VMM_FALLBACK;
+    }
+    if (quarantined || wait_failed) {
+        return VMM_FAILED;
+    }
+    if (bytes > slot.capacity) {
+        std::lock_guard<std::mutex> lock(vmm_mutex);
+        if (!idle || backend_count > 1) {
+            pending_peak = std::max(pending_peak, bytes);
+            return VMM_FALLBACK;
+        }
+        const size_t target = (bytes + page - 1) & ~(page - 1);
+        if (!slot.data) {
+            quarantined = true;
+            void * base = provider->reserve(limit, stream);
+            if (!base || (uintptr_t) base % page || limit > UINTPTR_MAX - (uintptr_t) base) {
+                GGML_LOG_ERROR("AllSpark: invalid VMM reservation (%zu bytes)\n", limit);
+                if (!release()) {
+                    GGML_ABORT("AllSpark: cannot release invalid VMM reservation");
+                }
+                return required ? VMM_FAILED : VMM_FALLBACK;
+            }
+            quarantined = false;
+            slot.data = base;
+            slot.alignment = page;
+        }
+        while (slot.capacity < target) {
+            // No host allocations after a successful remap. Retain the prefix
+            // on physical exhaustion, but never assume a failed remap is atomic.
+            quarantined = true;
+            const auto status = provider->append();
+            quarantined = status == ggml_allspark_vmm_provider::VMM_UNCERTAIN;
+            if (status != ggml_allspark_vmm_provider::VMM_APPENDED) {
+                GGML_LOG_ERROR("AllSpark: VMM %s failed at offset %zu\n",
+                               quarantined ? "APPEND" : "block allocation", slot.capacity);
+                return required || quarantined ? VMM_FAILED : VMM_FALLBACK;
+            }
+            slot.capacity += page;
+            peak_mapped = std::max(peak_mapped, slot.capacity);
+            ++growths;
+        }
+        if (slot.capacity >= pending_peak) {
+            pending_peak = 0;
+        }
+    }
+    slot.used = true;
+    return VMM_READY;
+}
+
+/**
+ * @brief Drops the mapping after all captured and queued consumers are gone.
+ * @return False if a consumer remains or Runtime could not release the group.
+ */
+bool ggml_allspark_vmm_workspace::release() {
+    if (!provider || (!slot.data && !quarantined)) {
+        return true;
+    }
+    if (!idle || !slot.reclaimable() || !provider->release()) {
+        return false;
+    }
+    slot = {};
+    pending_peak = 0;
+    if (quarantined && !required) {
+        provider.reset();
+    }
+    quarantined = false;
+    return true;
+}
+
+/**
+ * @brief Shares one slot between ordinary execution and graph preparation.
+ * @param size Required bytes, excluding alignment padding.
+ * @param use Kind of workspace for the ordinary pool.
+ * @param eligible Whether all consumers support VMM.
+ * @return True if either pool supplied a binding.
+ */
+bool ggml_allspark_pool_alloc::alloc_workspace(size_t size, ggml_allspark_pool_use use, bool eligible) {
+    GGML_ASSERT(!block && use != GGML_ALLSPARK_POOL_TEMPORARY);
+    auto & vmm = ctx.pool.vmm;
+    if (vmm.provider && size) {
+        if (eligible && ctx.pool.cache_limit) {
+            switch (vmm.borrow(size, ctx.stream)) {
+                case ggml_allspark_vmm_workspace::VMM_READY:
+                    block = &vmm.slot;
+                    return true;
+                case ggml_allspark_vmm_workspace::VMM_FAILED:
+                    return false;
+                case ggml_allspark_vmm_workspace::VMM_FALLBACK:
+                    break;
+            }
+        }
+        ++vmm.fallbacks;
+    }
+    return alloc(size, GGML_ALLSPARK_WORKSPACE_ALIGNMENT, use);
+}
+
+// pool
+
+/**
+ * @brief Borrows a suitably aligned block from the temporary pool.
+ *
+ * Searches for the smallest unused block satisfying capacity and alignment. If
+ * none is suitable, allocates enough bytes to align the returned device
+ * pointer. On an out-of-memory error, waits for the stream, releases cached
+ * blocks while preserving outstanding borrows and retries once.
+ *
+ * @param size Minimum usable bytes; must be nonzero.
+ * @param alignment The required power-of-two address alignment.
+ * @param ctx The owning backend context, used to wait before an allocation
+ * retry.
+ * @param use Keep multi-task intermediates separate from operator workspaces.
+ * @return A borrowed block, or nullptr on failure.
+ */
+ggml_allspark_allocation * ggml_allspark_pool::alloc(size_t size, size_t alignment,
+        ggml_backend_allspark_context & ctx, ggml_allspark_pool_use use) {
+    GGML_ASSERT(&ctx.pool == this && ctx.device == device && ctx.stream == stream);
+    GGML_ASSERT(alignment && (alignment & (alignment - 1)) == 0);
+    if (!size || size > SIZE_MAX - (alignment - 1)) {
+        return nullptr;
+    }
+    ggml_allspark_allocation * best = nullptr;
+    for (auto & block : blocks) {
+        if (block->used || block->capacity < size || block->alignment < alignment) {
+            continue;
+        }
+        if (block->graph_refs && block->graph_temporary != (use == GGML_ALLSPARK_POOL_TEMPORARY)) {
+            continue;
+        }
+        // Prefer reusing a graph binding over pinning another pool block.
+        if (use == GGML_ALLSPARK_POOL_GRAPH && best && bool(best->graph_refs) != bool(block->graph_refs)) {
+            if (block->graph_refs) {
+                best = block.get();
+            }
+            continue;
+        }
+        if (!best || block->capacity < best->capacity ||
+            (block->capacity == best->capacity && block->alignment < best->alignment)) {
+            best = block.get();
+        }
+    }
+    if (best) {
+        best->used = true;
+        best->last_used = graph_id;
+        stats.reuse_hits++;
+        return best;
+    }
+
+    const size_t raw_bytes = size + alignment - 1;
+    if (raw_bytes > SIZE_MAX - stats.reserved_bytes || !ggml_allspark_check(rtSetDevice(device), "rtSetDevice", device)) {
+        return nullptr;
+    }
+    auto block = std::make_unique<ggml_allspark_allocation>();
+    void * raw = nullptr;
+    rtError_t status = malloc_device(&raw, raw_bytes);
+    bool retried = false;
+    if (status == rtErrorMemoryAllocation && std::any_of(blocks.begin(), blocks.end(),
+            [](const auto & item) { return item->reclaimable(); })) {
+        // Previously returned blocks may still be in use on the stream. Keep current borrows intact.
+        GGML_LOG_DEBUG("AllSpark: pool[%d]: allocation of %zu bytes failed, trimming cached blocks and retrying\n", device, raw_bytes);
+        if (!ggml_allspark_wait(ctx)) {
+            return nullptr;
+        }
+        trim(0);
+        stats.oom_retries++;
+        retried = true;
+        raw = nullptr;
+        status = malloc_device(&raw, raw_bytes);
+    }
+    if (!ggml_allspark_check(status, "rtMalloc", device)) {
+        return nullptr;
+    }
+
+    // Own the device allocation until the pool has successfully registered it.
+    auto deleter = [this](void * ptr) { free_raw(ptr); };
+    std::unique_ptr<void, decltype(deleter)> owner(raw, deleter);
+    const uintptr_t addr = (uintptr_t) raw;
+    if (!addr || raw_bytes > UINTPTR_MAX - addr) {
+        GGML_LOG_ERROR("AllSpark: invalid pool allocation address on device %d\n", device);
+        return nullptr;
+    }
+    const uintptr_t aligned = (addr + alignment - 1) & ~(uintptr_t) (alignment - 1);
+    block->raw = raw;
+    block->data = (void *) aligned;
+    block->raw_bytes = raw_bytes;
+    block->capacity = raw_bytes - (aligned - addr);
+    block->alignment = alignment;
+    block->last_used = graph_id;
+    block->used = true;
+    auto * result = block.get();
+    blocks.push_back(std::move(block));
+    owner.release();
+    stats.new_allocations++;
+    stats.reserved_bytes += raw_bytes;
+    stats.peak_reserved_bytes = std::max(stats.peak_reserved_bytes, stats.reserved_bytes);
+    stats.oom_retry_successes += retried;
+    return result;
+}
+
+/**
+ * @brief Returns a borrowed block for subsequent use on the same stream.
+ *
+ * Marks the block available without waiting or freeing its device allocation.
+ * Stream ordering prevents later users from accessing the block before earlier
+ * work is complete.
+ *
+ * @param block The borrowed block, or nullptr if no block was borrowed.
+ * @param kernel_stream The stream on which the block was used.
+ */
+void ggml_allspark_pool::release_on_stream(ggml_allspark_allocation * block, rtStream_t kernel_stream) {
+    GGML_ASSERT(kernel_stream == stream);
+    if (block) {
+        GGML_ASSERT(block->used);
+        block->used = false;
+    }
+}
+
+/**
+ * @brief Returns all pool blocks after stream completion.
+ *
+ * Clears outstanding borrow flags after the stream has completed, including
+ * deferred returns from failed submissions.
+ *
+ * @pre The stream is synchronized and no local borrowers remain.
+ */
+void ggml_allspark_pool::release_completed() {
+    vmm.slot.used = false;
+    for (auto & block : blocks) {
+        block->used = false;
+    }
+}
+
+/**
+ * @brief Frees the original runtime allocation on its owning device.
+ *
+ * The adjusted aligned address must not be passed to the runtime. Failure to
+ * free is fatal.
+ *
+ * @param raw The original address returned by the runtime.
+ */
+void ggml_allspark_pool::free_raw(void * raw) {
+    if (!ggml_allspark_check(rtSetDevice(device), "rtSetDevice", device) ||
+        !ggml_allspark_check(free_device(raw), "rtFree", device)) {
+        GGML_ABORT("AllSpark: cannot free pool memory on device %d", device);
+    }
+}
+
+/**
+ * @brief Frees and removes the last cached block.
+ *
+ * Updates the reserved byte count before removing the allocation record.
+ *
+ * @pre The last block exists, is not borrowed and has no queued uses.
+ */
+void ggml_allspark_pool::free_last() {
+    const auto & block = blocks.back();
+    GGML_ASSERT(block->reclaimable());
+    free_raw(block->raw);
+    GGML_ASSERT(stats.reserved_bytes >= block->raw_bytes);
+    stats.reserved_bytes -= block->raw_bytes;
+    blocks.pop_back();
+}
+
+/**
+ * @brief Releases cached blocks to meet a reserved memory budget.
+ *
+ * Keeps borrows and graph bindings first, followed by recently used and smaller
+ * blocks. Releases cached blocks from the end until the budget is met or only
+ * protected blocks remain.
+ *
+ * @param limit The target reserved memory size in bytes.
+ *
+ * @pre The stream has completed.
+ */
+void ggml_allspark_pool::trim(size_t limit) {
+    if (stats.reserved_bytes <= limit) {
+        return;
+    }
+    std::sort(blocks.begin(), blocks.end(), [](const auto & a, const auto & b) {
+        if (a->reclaimable() != b->reclaimable()) {
+            return !a->reclaimable();
+        }
+        if (a->last_used != b->last_used) {
+            return a->last_used > b->last_used;
+        }
+        return a->raw_bytes < b->raw_bytes;
+    });
+    while (stats.reserved_bytes > limit && !blocks.empty() && blocks.back()->reclaimable()) {
+        const size_t bytes = blocks.back()->raw_bytes;
+        free_last();
+        stats.trimmed_bytes += bytes;
+    }
+}
+
+/**
+ * @brief Frees all device allocations owned by the pool.
+ *
+ * Releases each allocation and removes its record.
+ *
+ * @pre The stream has completed and all blocks have been returned.
+ */
+void ggml_allspark_pool::clear() {
+    if (!vmm.release()) {
+        GGML_ABORT("AllSpark: cannot destroy VMM workspace on device %d", device);
+    }
+    while (!blocks.empty()) {
+        free_last();
+    }
 }
 
 // backend

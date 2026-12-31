@@ -123,14 +123,29 @@ function(ggml_allspark_check_sdk)
     endif()
 
     if (GGML_ALLSPARK_USE_VMM)
-        list(APPEND CMAKE_REQUIRED_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}" "${ALLSPARK_RUNTIME_ROOT}/inc"
+        list(APPEND CMAKE_REQUIRED_INCLUDES "${ALLSPARK_RUNTIME_ROOT}/inc"
             "${ALLSPARK_RUNTIME_ROOT}/include" ${ALLSPARK_VMM_INCLUDE_DIRS})
         unset(GGML_ALLSPARK_VMM_LINKS CACHE)
         check_cxx_source_compiles([[
-            #include "vmm-runtime.cpp"
+            #include <internal/include/art/blockPool.h>
             int main() {
-                auto provider = ggml_allspark_vmm_create();
-                return provider && provider->release() ? 0 : 1;
+                rtContext_t context = nullptr;
+                int cluster = -1;
+                rtCtxGetCurrent(&context);
+                rtCtxGetClusterGroupId(context, &cluster);
+                auto * pool = GetBlockPoolMngr();
+                auto blocks = pool->AllocBlocks(1, PhysicalMemory, Strict, 0);
+                Block * block = blocks.front();
+                rtVASegmentGroup_t group = nullptr;
+                rtVASegmentGroupInfo_t info{};
+                void * base = nullptr;
+                rtAllocVASegmentGroup(&group, 1, BLOCK_SIZE, nullptr);
+                rtGetVASegmentGroupInfo(group, &info);
+                rtGetVASegmentGroupAddress(group, 0, &base);
+                rtRemapVASegmentGroup(group, &block, RT_VA_REMAP_APPEND);
+                rtFreeVASegmentGroup(&group);
+                pool->FreeBlocks(blocks);
+                return 0;
             }
         ]] GGML_ALLSPARK_VMM_LINKS)
         if (NOT GGML_ALLSPARK_VMM_LINKS)
@@ -178,12 +193,9 @@ ggml_add_backend_library(ggml-allspark
     op_tensor.h
     allspark_ops.cpp
     allspark_ops.h
-    vmm.cpp
-    vmm.h
     common.h)
 
 if (GGML_ALLSPARK_USE_VMM)
-    target_sources(ggml-allspark PRIVATE vmm-runtime.cpp)
     target_compile_definitions(ggml-allspark PRIVATE GGML_ALLSPARK_USE_VMM)
     target_include_directories(ggml-allspark SYSTEM PRIVATE
         "${ALLSPARK_RUNTIME_ROOT}/inc" "${ALLSPARK_RUNTIME_ROOT}/include" ${ALLSPARK_VMM_INCLUDE_DIRS})
