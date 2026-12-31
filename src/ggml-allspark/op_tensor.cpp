@@ -88,6 +88,29 @@ allspark::aclib::DataType ggml_allspark_dtype(ggml_type type) {
 }
 
 /**
+ * @brief Proves that successively wider strides separate storage units.
+ *
+ * @param tensor Validated nonempty tensor with a representable byte span.
+ * @return True for disjoint units, false if the test is inconclusive.
+ */
+static bool ggml_allspark_disjoint_strides(const ggml_tensor * tensor) {
+    std::array<int, GGML_MAX_DIMS> axes = { 0, 1, 2, 3 };
+    std::sort(axes.begin(), axes.end(), [tensor](int a, int b) { return tensor->nb[a] < tensor->nb[b]; });
+    const int64_t block = ggml_blck_size(tensor->type);
+    size_t span = ggml_type_size(tensor->type);
+    for (int axis : axes) {
+        const int64_t count = axis == 0 ? tensor->ne[0] / block : tensor->ne[axis];
+        if (count > 1) {
+            if (tensor->nb[axis] < span) {
+                return false;
+            }
+            span += (count - 1) * tensor->nb[axis];
+        }
+    }
+    return true;
+}
+
+/**
  * @brief Checks whether a tensor layout can be represented by ACLIB.
  *
  * Validates the byte span and element-aligned strides. When overlap checking
@@ -103,8 +126,6 @@ static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor, size_t elemen
     if (!ggml_allspark_nbytes(tensor, span_bytes) || !span_bytes || span_bytes > INT64_MAX) {
         return false;
     }
-    // The ACLIB contract for overlapping views is not established.
-    std::array<int, GGML_MAX_DIMS> axes = { 0, 1, 2, 3 };
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
         if (tensor->nb[i] % element_size || tensor->nb[i] / element_size > INT64_MAX ||
             tensor->ne[i] <= 0) {
@@ -114,19 +135,7 @@ static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor, size_t elemen
     if (!check_overlap) {
         return true;
     }
-    std::sort(axes.begin(), axes.end(), [tensor](int a, int b) { return tensor->nb[a] < tensor->nb[b]; });
-    const int64_t block = ggml_blck_size(tensor->type);
-    size_t span = ggml_type_size(tensor->type);
-    for (int axis : axes) {
-        const int64_t count = axis == 0 ? tensor->ne[0] / block : tensor->ne[axis];
-        if (count > 1) {
-            if (tensor->nb[axis] < span) {
-                return false;
-            }
-            span += (count - 1) * tensor->nb[axis];
-        }
-    }
-    return true;
+    return ggml_allspark_disjoint_strides(tensor);
 }
 
 /**
@@ -419,6 +428,99 @@ static bool ggml_allspark_supports_binary_types(const ggml_tensor * tensor) {
 }
 
 /**
+ * @brief Checks interleaved writes that fail the stride test.
+ *
+ * Sort contiguous runs by address, falling back to individual elements
+ * when the innermost axis has gaps. Reads need no such restriction.
+ *
+ * @param tensor Scalar output with validated dimensions and strides.
+ * @param span Addressed byte span, including gaps.
+ * @return True if no two output elements share storage.
+ */
+static bool ggml_allspark_disjoint_writes(const ggml_tensor * tensor, size_t span) {
+    const size_t bytes = ggml_type_size(tensor->type);
+    const size_t count = ggml_nelements(tensor);
+    if (count > span / bytes) {
+        return false;
+    }
+    const size_t width = tensor->nb[0] == bytes ? tensor->ne[0] : 1;
+    std::vector<size_t> starts;
+    if (count / width > starts.max_size()) {
+        return false;
+    }
+    try {
+        starts.reserve(count / width);
+        for (size_t i = 0; i < count; i += width) {
+            size_t offset = 0;
+            size_t index = i;
+            for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+                offset += index % tensor->ne[axis] * tensor->nb[axis];
+                index /= tensor->ne[axis];
+            }
+            starts.push_back(offset);
+        }
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    std::sort(starts.begin(), starts.end());
+    for (size_t i = 1; i < starts.size(); ++i) {
+        if (starts[i] - starts[i - 1] < width * bytes) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Constructs the strided destination shared by ACC and SET.
+ *
+ * Both operations encode three byte strides, an offset and an in-place
+ * flag. Read rows may overlap. Only ambiguous write layouts need sorting.
+ *
+ * @param dst ACC or SET with a contiguous base and a row-wise patch.
+ * @param target Unbound view of the patch region within dst.
+ * @return True if the layout is supported before or after allocation.
+ */
+bool ggml_allspark_prepare_patch(const ggml_tensor * dst, ggml_tensor & target) {
+    if (!dst || !dst->src[0] || !dst->src[1] || (dst->op != GGML_OP_ACC && dst->op != GGML_OP_SET) ||
+        (dst->type != GGML_TYPE_F32 && !(dst->op == GGML_OP_SET && dst->type == GGML_TYPE_I32))) {
+        return false;
+    }
+    const auto * base = dst->src[0];
+    const auto * patch = dst->src[1];
+    const size_t bytes = ggml_type_size(dst->type);
+    const int32_t offset = ggml_get_op_params_i32(dst, 3);
+    const int32_t inplace = ggml_get_op_params_i32(dst, 4);
+    size_t span, capacity;
+    if (base->type != dst->type || patch->type != dst->type || !ggml_are_same_shape(base, dst) ||
+        !ggml_is_contiguous(base) || !ggml_is_contiguous(dst) || patch->nb[0] != bytes ||
+        (inplace != 0 && inplace != 1) || offset < 0 || offset >= (1 << 30) || offset % bytes ||
+        !ggml_allspark_storage_layout(base, true, span) || !ggml_allspark_storage_layout(dst, true, capacity) ||
+        size_t(offset) > capacity) {
+        return false;
+    }
+
+    target = *patch;
+    target.data = nullptr;
+    target.view_src = nullptr;
+    target.view_offs = offset;
+    for (int axis = 1; axis < GGML_MAX_DIMS; ++axis) {
+        const int32_t stride = ggml_get_op_params_i32(dst, axis - 1);
+        if (stride < 0 || stride % bytes || patch->nb[axis] % bytes) {
+            return false;
+        }
+        target.nb[axis] = stride;
+    }
+    if (ggml_is_empty(patch)) {
+        return true;
+    }
+    return ggml_allspark_storage_layout(patch, false, span) &&
+           ggml_allspark_storage_layout(&target, false, span) && span <= capacity - target.view_offs &&
+           ggml_nelements(patch) <= ggml_nelements(base) &&
+           (ggml_allspark_disjoint_strides(&target) || ggml_allspark_disjoint_writes(&target, span));
+}
+
+/**
  * @brief Validates binary element-wise metadata and computes the operand byte spans.
  *
  * Checks scalar type mappings and ggml repetition rules, including whether a
@@ -434,30 +536,27 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
     }
     const ggml_tensor * a = tensor->src[0];
     const ggml_tensor * b = tensor->src[1];
-    const bool div = tensor->op == GGML_OP_DIV;
-    if ((div && tensor->src[2]) || !ggml_allspark_supports_binary_types(tensor)) {
+    if (tensor->src[2] || !ggml_allspark_supports_binary_types(tensor)) {
         return false;
     }
     const std::array<const ggml_tensor *, 3> tensors = { a, b, tensor };
     for (size_t i = 0; i < tensors.size(); ++i) {
         plan.dtypes[i] = ggml_allspark_dtype(tensors[i]->type);
-        if (plan.dtypes[i] == allspark::aclib::DataType::kDefault) {
-            return false;
-        }
         plan.element_sizes[i] = ggml_type_size(tensors[i]->type);
-        const bool check_overlap = tensor->op == GGML_OP_ADD || ((div || tensor->op == GGML_OP_MUL) && i == 2);
-        if (!ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i], check_overlap)) {
+        if (!ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i], false)) {
+            return false;
+        }
+        plan.pack[i] = !ggml_allspark_disjoint_strides(tensors[i]);
+        if (plan.pack[i] && !ggml_allspark_storage_layout(tensors[i], false, plan.span_bytes[i])) {
             return false;
         }
     }
-    if (!ggml_are_same_shape(a, tensor) || !ggml_can_repeat(b, a)) {
+    if (!ggml_are_same_shape(a, tensor) || !ggml_can_repeat(b, a) ||
+        (plan.pack[2] && !ggml_allspark_disjoint_writes(tensor, plan.span_bytes[2]))) {
         return false;
     }
-    // The non-overlapping DIV output bounds both input element counts, but a
-    // repeated F32 divisor may have a larger logical size than its byte span.
-    if (div && ggml_nelements(b) > INT64_MAX / (int64_t) plan.element_sizes[1]) {
-        return false;
-    }
+    // Packed submissions use a separate result until all input reads finish.
+    plan.pack[2] = plan.pack[0] || plan.pack[1] || plan.pack[2];
     for (int i = ggml_n_dims(tensor) - 1; i >= 0; --i) {
         if (a->ne[i] > b->ne[i] && b->ne[i] > 1) {
             for (size_t j = 0; j < tensors.size(); ++j) {
@@ -489,7 +588,7 @@ bool ggml_allspark_dense_f32_binary(const ggml_tensor * dst) {
 /**
  * @brief Classifies the destination against each validated input range.
  *
- * @param dst ADD or MUL node in ggml operand order.
+ * @param dst Binary node in ggml operand order.
  * @param device Device owning the three tensors.
  * @param spans Byte spans including any stride gaps.
  * @param route Direct, in-place or staged dispatch for this binding.
@@ -519,14 +618,15 @@ bool ggml_allspark_check_binary_storage(const ggml_tensor * dst, int device, con
         return dst->buffer == src->buffer && dst->data == src->data && spans[2] == spans[i] &&
             ggml_are_same_layout(dst, src);
     };
-    // ACLIB can update the left operand of strided and broadcast layouts.
-    if (exact(0) && (!overlap1 || (dst->op == GGML_OP_MUL && exact(1)))) {
-        route = GGML_ALLSPARK_BINARY_SELF_0;
+    if (exact(0)) {
+        // Preserve the original right operand if the in-place update would overwrite it.
+        route = overlap1 && !exact(1) ? GGML_ALLSPARK_BINARY_SNAPSHOT : GGML_ALLSPARK_BINARY_SELF_0;
         return true;
     }
-    if (ggml_allspark_dense_f32_binary(dst) && (!overlap0 || exact(0)) && (!overlap1 || exact(1))) {
-        // If both inputs are the same view, keep the original operand order.
-        route = overlap0 ? GGML_ALLSPARK_BINARY_SELF_0 : GGML_ALLSPARK_BINARY_SELF_1;
+    // Only commutative operations can swap the two ACLIB inputs.
+    if ((dst->op == GGML_OP_ADD || dst->op == GGML_OP_MUL) && !overlap0 && exact(1) &&
+        ggml_allspark_dense_f32_binary(dst)) {
+        route = GGML_ALLSPARK_BINARY_SELF_1;
         return true;
     }
     route = GGML_ALLSPARK_BINARY_STAGED;
@@ -545,7 +645,13 @@ bool ggml_allspark_validate_binary_binding(const ggml_tensor * dst, int device, 
     ggml_allspark_binary_plan plan;
     const bool quantized = dst->op == GGML_OP_ADD && dst->src[0] && ggml_is_quantized(dst->src[0]->type);
     const bool valid = quantized ? ggml_allspark_prepare_binary(dst, plan) : ggml_allspark_validate_binary_layout(dst, plan);
-    return valid && ggml_allspark_check_binary_storage(dst, device, plan.span_bytes, route);
+    if (!valid || !ggml_allspark_check_binary_storage(dst, device, plan.span_bytes, route)) {
+        return false;
+    }
+    if (plan.pack[2]) {
+        route = GGML_ALLSPARK_BINARY_STAGED;
+    }
+    return true;
 }
 
 /**
@@ -560,6 +666,7 @@ bool ggml_allspark_validate_binary_binding(const ggml_tensor * dst, int device, 
  * @return True if the layouts were prepared successfully, false otherwise.
  */
 bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_binary_plan & plan) {
+    plan.pack = {};
     if (tensor && tensor->op == GGML_OP_ADD && tensor->src[0] && ggml_is_quantized(tensor->src[0]->type)) {
         const auto * a = tensor->src[0];
         const auto * b = tensor->src[1];
@@ -592,6 +699,16 @@ bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_bina
                 plan.layouts[j].append(j == 1 ? 1 : repeats, stride * b->ne[i]);
             }
             plan.layouts[j].append(split ? b->ne[i] : tensors[j]->ne[i], stride);
+        }
+    }
+    for (size_t j = 0; j < tensors.size(); ++j) {
+        if (plan.pack[j]) {
+            auto & layout = plan.layouts[j];
+            int64_t stride = 1;
+            for (size_t axis = layout.rank; axis > 0; --axis) {
+                layout.strides[axis - 1] = stride;
+                stride *= layout.shape[axis - 1];
+            }
         }
     }
     return true;

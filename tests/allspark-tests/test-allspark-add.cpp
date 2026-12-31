@@ -74,7 +74,9 @@ static bool test_overlap(ggml_backend_t backend, size_t count, size_t a_offset, 
     const bool overlaps_b = y_offset < b_offset + b_count && b_offset < y_offset + y_span;
     const bool exact_a = y_offset == a_offset && y_stride == 1;
     const bool exact_b = y_offset == b_offset && y_stride == 1 && b_count == count;
-    const bool inplace = (exact_a && !overlaps_b) || (exact_b && (!overlaps_a || exact_a));
+    const bool swapped = exact_b && !overlaps_a;
+    const bool inplace = exact_a || swapped;
+    const bool snapshot = exact_a && overlaps_b && !exact_b;
     const bool staged = !inplace && (overlaps_a || overlaps_b);
     for (int round = 0; round < 2; ++round) {
         std::vector<float> input(total), result(total);
@@ -89,6 +91,7 @@ static bool test_overlap(ggml_backend_t backend, size_t count, size_t a_offset, 
         const bool submitted = ggml_allspark_binary_op<ggml_allspark_add>(backend_ctx, y);
         const bool dispatched = backend_ctx.inflight.size() == 1 &&
             backend_ctx.inflight.front()->op.index() == size_t(inplace) &&
+            (backend_ctx.inflight.front()->inputs[1]->ptr.get() != (swapped ? a->data : b->data)) == snapshot &&
             (backend_ctx.inflight.front()->outputs.front()->ptr.get() != y->data) == staged;
         ggml_backend_synchronize(backend);
         ggml_backend_tensor_get(whole, result.data(), 0, total * sizeof(float));
@@ -551,6 +554,7 @@ int main() {
     ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
     ggml_backend_ptr cpu(ggml_backend_dev_init(cpu_dev, nullptr));
     if (!backend || !cpu) return 1;
+    if (!check_binary_views(backend.get(), cpu.get(), ggml_add_inplace)) return 1;
     test_graph actual(backend.get());
     test_graph reference(cpu.get());
     if (!actual.buffer || !reference.buffer || !ggml_backend_dev_supports_op(dev, actual.y)) return 1;

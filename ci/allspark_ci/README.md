@@ -129,6 +129,11 @@ GX815P 默认使用 `ACLIB_VERSION="develop"`。Release 构建按目标下载以
 
 安装脚本生成的 `allspark_env.source` 通过 `ALLSPARK_RUNTIME_ROOT` 指向包含 `output/` 的安装目录。存在 GCCL 库时，通过 `ALLSPARK_GCCL_LIB` 记录其路径。
 
+Sourcing `allspark_env.source` defaults `RUNTIME_LOG_LEVEL` to `0` (errors only)
+to keep runtime warnings out of CLI output. Errors can still reach stdout.
+Set `RUNTIME_LOG_LEVEL=1` before sourcing the file to enable warnings.
+Any non-empty value set by the caller is preserved.
+
 `ALLSPARK_DEPENDENCY_CACHE_DIR` 保存按摘要归档的 SIM Runtime，并可复用模拟器和推理卡 Runtime 归档。通过 `ALLSPARK_ACLIB_TARBALL` 可指定本地 ACLib 归档，显式设置 `ALLSPARK_ACLIB_SHA256` 可固定其摘要。`ALLSPARK_RUNTIME_VERSION_FILE` 可指定另一份依赖配置，例如为 SIM v21.2 提供期望的归档摘要。
 
 ## ASIC 板端 CI

@@ -67,6 +67,7 @@ enum ggml_allspark_binary_route {
     GGML_ALLSPARK_BINARY_DIRECT,
     GGML_ALLSPARK_BINARY_SELF_0,
     GGML_ALLSPARK_BINARY_SELF_1,
+    GGML_ALLSPARK_BINARY_SNAPSHOT,
     GGML_ALLSPARK_BINARY_STAGED,
 };
 
@@ -82,6 +83,7 @@ struct ggml_allspark_binary_plan {
     std::array<allspark::aclib::DataType, 3> dtypes{};
     std::array<size_t, 3> element_sizes{};
     ggml_allspark_binary_route route = GGML_ALLSPARK_BINARY_DIRECT;
+    std::array<bool, 3> pack{}; // Dense scratch for irregular views, in operand order.
 };
 
 /**
@@ -160,10 +162,21 @@ bool ggml_allspark_nbytes(const ggml_tensor * tensor, size_t & size);
 bool ggml_allspark_storage_layout(const ggml_tensor * tensor, bool write, size_t & span);
 
 /**
+ * @brief Validates ACC and SET and describes the writable patch in bytes.
+ *
+ * @param dst A possibly unallocated ACC or SET node.
+ * @param target Local descriptor with destination strides and byte offset.
+ * The caller binds the device address after checking storage.
+ * @return True for in-bounds, disjoint destination rows.
+ */
+bool ggml_allspark_prepare_patch(const ggml_tensor * dst, ggml_tensor & target);
+
+/**
  * @brief Prepares ACLIB layouts and byte spans for a binary element-wise node.
  *
  * Maps each representable scalar operand type independently.
  * Src1 must repeat to src0, and dst must have the shape of src0.
+ * Irregular views use dense layouts for packed device storage.
  * Block-quantized ADD requires equal shapes and binds layouts at submission.
  *
  * @param tensor The binary destination tensor with its two sources.
@@ -181,7 +194,7 @@ bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_bina
 bool ggml_allspark_dense_f32_binary(const ggml_tensor * dst);
 
 /**
- * @brief Validates allocated ADD/MUL operands and selects their writeback.
+ * @brief Validates allocated binary operands and selects their writeback.
  *
  * @param dst The binary node with its original ordered sources.
  * @param device Expected AllSpark device.
@@ -193,7 +206,7 @@ bool ggml_allspark_check_binary_storage(const ggml_tensor * dst, int device, con
         ggml_allspark_binary_route & route);
 
 /**
- * @brief Checks ADD/MUL and selects a writeback before the first submission.
+ * @brief Checks binary operands and selects a writeback before the first submission.
  *
  * @param dst Binary node with allocated operands.
  * @param device Expected AllSpark device.

@@ -3,6 +3,168 @@
 #include "common.h"
 
 /**
+ * @brief Checks the dense FP32 windows and cropped output of WIN_UNPART.
+ *
+ * @param dst Window reconstruction node.
+ * @return True if ACLIB can reconstruct the requested image.
+ */
+bool ggml_allspark_supports_win_unpart(const ggml_tensor * dst);
+
+/**
+ * @brief Submits window reconstruction to the AllSpark stream.
+ *
+ * @param ctx Backend retaining the operator until stream completion.
+ * @param dst Supported WIN_UNPART node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_win_unpart(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks WKV7 F32 contiguous shapes against ACLIB restrictions.
+ * @param dst WKV7 node and its inputs.
+ * @return True if the node can be submitted.
+ */
+bool ggml_allspark_supports_rwkv_wkv7(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues WKV7 with descriptors retained until stream completion.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported WKV7 node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_rwkv_wkv7(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks gated linear attention F32 shapes and scale.
+ * @param dst Gated linear attention node and its inputs.
+ * @return True if the node can be submitted.
+ */
+bool ggml_allspark_supports_gated_linear_attn(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues gated linear attention until stream completion.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported gated linear attention node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_gated_linear_attn(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks TOP_K_MASK types, shapes and representable strides.
+ *
+ * @param dst Mask node and its optional inputs.
+ * @return True if ACLIB can represent the node.
+ */
+bool ggml_allspark_supports_top_k_mask(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues TOP_K_MASK including optional and empty inputs.
+ *
+ * @param ctx Backend context retaining execution resources until completion.
+ * @param dst Supported mask node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_top_k_mask(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks RWKV_WKV6 shapes and contiguous F32 layouts.
+ *
+ * @param dst Recurrent state node.
+ * @return True if the ACLIB descriptors are supported.
+ */
+bool ggml_allspark_supports_rwkv_wkv6(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues RWKV_WKV6 and retains its resources until completion.
+ *
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported recurrent state node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_rwkv_wkv6(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks DSV4_HC_COMB shapes, attributes and 32-bit byte limits.
+ *
+ * @param dst Combination node and its inputs.
+ * @return True if the descriptors and attributes are supported.
+ */
+bool ggml_allspark_supports_dsv4_hc_comb(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues DSV4_HC_COMB with strided read-only inputs.
+ *
+ * @param ctx Backend context retaining execution resources until completion.
+ * @param dst Supported combination node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_dsv4_hc_comb(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks SSM_SCAN types, layouts and 32-bit byte limits.
+ *
+ * @param dst Scan node and its inputs.
+ * @return True if the ACLIB descriptors are supported.
+ */
+bool ggml_allspark_supports_ssm_scan(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues SSM_SCAN using the backend stream and workspace pool.
+ *
+ * @param ctx Backend context retaining execution resources until completion.
+ * @param dst Supported scan node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_ssm_scan(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks GET_REL_POS types, shape and contiguous layouts.
+ *
+ * @param dst Relative position lookup node.
+ * @return True if the ACLIB descriptors are supported.
+ */
+bool ggml_allspark_supports_get_rel_pos(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues GET_REL_POS without calling its unimplemented Infer.
+ *
+ * @param ctx Backend context retaining execution resources until completion.
+ * @param dst Supported relative position lookup node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_get_rel_pos(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks timestep embedding metadata against ACLIB restrictions.
+ * @param dst Timestep embedding node.
+ * @return True when descriptors and attributes are supported.
+ */
+bool ggml_allspark_supports_timestep_embedding(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues timestep embedding on the backend stream.
+ * @param ctx Backend context retaining descriptors until completion.
+ * @param dst Supported timestep embedding node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_timestep_embedding(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks equality reduction metadata against ACLIB restrictions.
+ * @param dst Equality reduction node.
+ * @return True when descriptors and attributes are supported.
+ */
+bool ggml_allspark_supports_count_equal(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues equality reduction on the backend stream.
+ * @param ctx Backend context retaining descriptors until completion.
+ * @param dst Supported equality reduction node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_count_equal(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks XIELU metadata and recoverable raw attributes.
  * @param dst XIELU output and input metadata.
  * @return True when the node can be submitted.
@@ -18,6 +180,23 @@ bool ggml_allspark_supports_xielu(const ggml_tensor * dst);
 bool ggml_allspark_xielu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Checks dense F32 bias tensors and exact in-place destination views.
+ *
+ * @param dst Addition node and its inputs.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_add_rel_pos(const ggml_tensor * dst);
+
+/**
+ * @brief Adds relative positions after preserving any overlapping bias data.
+ *
+ * @param ctx Backend context retaining descriptors and scratch until completion.
+ * @param dst Supported addition node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_add_rel_pos(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks ADD_ID types, shapes and row strides.
  * @param dst Indexed addition node and its inputs.
  * @return True if the ACLIB descriptors are representable.
@@ -31,6 +210,23 @@ bool ggml_allspark_supports_add_id(const ggml_tensor * dst);
  * @return True if submission succeeds.
  */
 bool ggml_allspark_add_id(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks strided 3D window inputs and a dense F16 or F32 output.
+ *
+ * @param dst Window extraction node and its inputs.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_im2col_3d(const ggml_tensor * dst);
+
+/**
+ * @brief Extracts 3D windows using kernel dimensions and F32 input values.
+ *
+ * @param ctx Backend context retaining descriptors and scratch until completion.
+ * @param dst Supported extraction node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_im2col_3d(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks IM2COL types, contiguous layouts and attributes.
@@ -93,14 +289,19 @@ bool ggml_allspark_supports_gelu_quick(const ggml_tensor * dst);
 bool ggml_allspark_gelu_quick(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks ACC metadata for F32 accumulation into a subview.
+ * @brief Checks F32 accumulation into a strided subview.
+ *
+ * Target rows must be disjoint. Overlapping patches are read from
+ * their original contents before target updates.
+ *
  * @param dst The accumulation node and its two inputs.
  * @return True when the ACLIB descriptors are representable.
  */
 bool ggml_allspark_supports_acc(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues the optional base copy and in-place subview addition.
+ * @brief Enqueues ACC with a stream-ordered patch snapshot if needed.
+ *
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported ACC node.
  * @return True if all operations were submitted.
@@ -192,7 +393,8 @@ bool ggml_allspark_cumsum(ggml_backend_allspark_context & ctx, ggml_tensor * dst
 bool ggml_allspark_supports_soft_max(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues F32 softmax with optional mask and in-place output.
+ * @brief Enqueues F32 softmax, protecting aliased logits and masks.
+ *
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported softmax node.
  * @return True if the operation was submitted.
@@ -346,6 +548,23 @@ bool ggml_allspark_supports_argsort(const ggml_tensor * dst);
 bool ggml_allspark_argsort(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Checks dense F32, F16 or BF16 matrices and overlap-add parameters.
+ *
+ * @param dst Restoration node and its source.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_col2im_1d(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues COL2IM_1D with canonical strides for singleton dimensions.
+ *
+ * @param ctx Backend context retaining the operator until completion.
+ * @param dst Supported restoration node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_col2im_1d(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks POOL_1D metadata for ACLIB submission.
  * @param dst Pooling node and input.
  * @return True when the descriptors and parameters are representable.
@@ -374,6 +593,23 @@ bool ggml_allspark_supports_pool_2d(const ggml_tensor * dst);
  * @return True when the operation is submitted successfully.
  */
 bool ggml_allspark_pool_2d(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks dense F32 windows and the padded output byte limit.
+ *
+ * @param dst Window partition node and its input.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_win_part(const ggml_tensor * dst);
+
+/**
+ * @brief Partitions a dense image with canonical ACLIB strides.
+ *
+ * @param ctx Backend context retaining descriptors until completion.
+ * @param dst Supported window partition node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_win_part(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks a resampling node for representable ACLIB metadata.
@@ -578,7 +814,8 @@ bool ggml_allspark_ssm_conv(ggml_backend_allspark_context & ctx, ggml_tensor * d
 bool ggml_allspark_supports_set(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues SET using a staged input and row copies.
+ * @brief Enqueues SET using row copies and a snapshot for aliased input.
+ *
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The supported SET node.
  * @return True if all copies were submitted, false otherwise.
@@ -609,6 +846,23 @@ bool ggml_allspark_concat(ggml_backend_allspark_context & ctx, ggml_tensor * dst
  * @return True if submission succeeded, false otherwise.
  */
 bool ggml_allspark_log(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks a strided F32 input and its dense periodic reduction target.
+ *
+ * @param dst Reduction node and its source.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_repeat_back(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues REPEAT_BACK or zeros the destination for an empty input.
+ *
+ * @param ctx Backend context retaining the operator until completion.
+ * @param dst Supported reduction node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_repeat_back(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks whether a REPEAT node can be represented by ACLIB.
@@ -1030,10 +1284,34 @@ bool ggml_allspark_exp(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 bool ggml_allspark_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Gathers irregular binary inputs and scatters a separate result.
+ *
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The original destination and source views.
+ * @param plan Operand layouts with dense strides for packed tensors.
+ * @param submit The binary operation to enqueue on the prepared storage.
+ * @return True when all copies and the operation were submitted.
+ */
+bool ggml_allspark_binary_packed(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
+        const ggml_allspark_binary_plan & plan, decltype(&ggml_allspark_add) submit);
+
+/**
+ * @brief Gathers an operand into dense storage before overlapping writes.
+ *
+ * @param ctx Backend context owning the stream and pool.
+ * @param input Local descriptor updated with the packed data and strides.
+ * @param snapshot Storage retained through the last use of the operand.
+ * @return True after all reads have been queued.
+ */
+bool ggml_allspark_snapshot_operand(ggml_backend_allspark_context & ctx, ggml_tensor & input,
+        ggml_allspark_pool_alloc & snapshot);
+
+/**
  * @brief Prepares the operand layouts and submits a binary element-wise node.
  *
- * Selects exact ADD/MUL aliases before staging other supported overlaps.
- * Aliased SUB and DIV retain their original operand order and temporary output.
+ * Snapshot a partially aliased right operand before an in-place update.
+ * Other overlapping outputs use temporary storage to preserve both inputs
+ * and the gaps in strided destinations.
  *
  * @tparam binary_op The submission function for the dispatched operation.
  * @param ctx The backend context owning the execution stream.
@@ -1049,29 +1327,25 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
         GGML_LOG_ERROR("AllSpark: invalid operand layout or type for %s\n", dst ? dst->name : "(null)");
         return false;
     }
-    if (dst->op == GGML_OP_ADD || dst->op == GGML_OP_MUL) {
-        if (!ggml_allspark_check_binary_storage(dst, ctx.device, plan.span_bytes, plan.route)) {
+    if (!ggml_allspark_check_binary_storage(dst, ctx.device, plan.span_bytes, plan.route)) {
+        return false;
+    }
+    if (plan.pack[2]) {
+        plan.route = GGML_ALLSPARK_BINARY_DIRECT;
+        return ggml_allspark_binary_packed(ctx, dst, plan, binary_op);
+    }
+    if (plan.route == GGML_ALLSPARK_BINARY_SNAPSHOT) {
+        ggml_allspark_pool_alloc snapshot(ctx);
+        ggml_tensor rhs = *dst->src[1];
+        ggml_tensor result = *dst;
+        result.src[1] = &rhs;
+        plan.route = GGML_ALLSPARK_BINARY_SELF_0;
+        if (!ggml_allspark_snapshot_operand(ctx, rhs, snapshot) ||
+            !ggml_allspark_prepare_binary(&result, plan) || !binary_op(ctx, &result, plan)) {
             return false;
         }
-    } else {
-        if (dst->op == GGML_OP_DIV) {
-            const std::array<const ggml_tensor *, 3> tensors = { dst->src[0], dst->src[1], dst };
-            for (size_t i = 0; i < tensors.size(); ++i) {
-                if (!ggml_allspark_tensor_storage(tensors[i], ctx.device, plan.span_bytes[i]) ||
-                    (uintptr_t) tensors[i]->data % plan.element_sizes[i]) {
-                    GGML_LOG_ERROR("AllSpark: invalid storage for %s operand of %s on device %d\n",
-                                   i == 2 ? "output" : (i == 0 ? "src0" : "src1"), dst->name, ctx.device);
-                    return false;
-                }
-            }
-        }
-        const bool overlap0 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[0]->data, plan.span_bytes[0]);
-        const bool overlap1 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1]);
-        const bool inplace = dst->data == dst->src[0]->data && ggml_are_same_layout(dst, dst->src[0]) &&
-            (!overlap1 || (dst->data == dst->src[1]->data && ggml_are_same_layout(dst, dst->src[1])));
-        if (!inplace && (overlap0 || overlap1)) {
-            plan.route = GGML_ALLSPARK_BINARY_STAGED;
-        }
+        snapshot.allow_release();
+        return true;
     }
     if (plan.route == GGML_ALLSPARK_BINARY_STAGED) {
         ggml_allspark_pool_alloc temporary(ctx);
