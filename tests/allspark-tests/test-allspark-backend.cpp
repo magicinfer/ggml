@@ -1421,6 +1421,8 @@ static void test_alternating_replay(ggml_backend_dev_t device) {
     auto & ctx = context(backend.get());
     auto & cache = *ctx.graph_cache;
     test_graph a(backend.get(), true), b(backend.get(), true);
+    a.graph->uid = 1;
+    b.graph->uid = 2;
     values x{}, y{}, result{};
     x.fill(1);
     y.fill(2);
@@ -1442,6 +1444,7 @@ static void test_alternating_replay(ggml_backend_dev_t device) {
         GGML_ASSERT(ggml_backend_graph_compute_async(backend.get(), g.graph) == GGML_STATUS_SUCCESS);
     }
     GGML_ASSERT(cache.hits == 30 && cache.launches == 32 && ctx.inflight_graphs.size() == 2);
+    GGML_ASSERT(cache.uid_hits == 30 && cache.preflights == 2 && cache.by_uid.size() == 2);
     GGML_ASSERT(ctx.pool.stats.new_allocations == 1 && ctx.pool.stats.reuse_hits == 2);
     GGML_ASSERT(ctx.pool.blocks.front()->graph_refs == 2 && !ctx.pool.blocks.front()->used);
     GGML_ASSERT(ctx.pool.stats.graph_bytes == ctx.pool.stats.reserved_bytes);
@@ -1453,6 +1456,88 @@ static void test_alternating_replay(ggml_backend_dev_t device) {
     }
     GGML_ASSERT(ctx.inflight_graphs.empty() && ctx.pool.blocks.front()->graph_refs == 2);
     std::puts("AllSpark graph: 32 alternating launches, 2 executables and 1 pool block passed");
+}
+
+/**
+ * @brief Checks UID rebinding, exact lookup and removal of stale split entries.
+ *
+ * @param device Device providing an isolated two-entry cache.
+ */
+static void test_uid_index(ggml_backend_dev_t device) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(device, "graph=on,graph_cache_capacity=2"));
+    GGML_ASSERT(backend);
+    auto & cache = *context(backend.get()).graph_cache;
+    test_graph a(backend.get()), b(backend.get()), c(backend.get());
+    values x{}, y{}, expected{};
+    x.fill(3);
+    y.fill(2);
+    expected.fill(10);
+    const auto check = [&](test_graph & g, uint64_t uid) {
+        g.graph->uid = uid;
+        GGML_ASSERT(g.compute(backend.get(), x, y) == expected);
+        GGML_ASSERT(cache.by_uid.size() <= cache.lru.size());
+    };
+    check(a, 1);
+    check(a, 1);
+    check(a, 0);
+    check(a, 2);
+    check(a, 2);
+    GGML_ASSERT(cache.captures == 1 && cache.uid_hits == 2 && cache.preflights == 3);
+    GGML_ASSERT(!cache.by_uid.count(1) && cache.by_uid.at(2) == cache.lru.begin());
+    auto shorter = *a.graph;
+    --shorter.n_nodes;
+    GGML_ASSERT(cache.find_uid(&shorter) == cache.lru.end());
+    shorter.n_nodes = 0;
+    shorter.nodes = nullptr;
+    GGML_ASSERT(cache.find_uid(&shorter) == cache.lru.end());
+
+    // A key collision must not replay a different first node.
+    check(b, 2);
+    GGML_ASSERT(cache.captures == 2 && cache.by_uid.size() == 1 && !cache.lru.back().uid);
+    check(a, 3);
+    check(c, 4);
+    GGML_ASSERT(cache.evictions == 1 && !cache.by_uid.count(2) && cache.by_uid.size() == 2);
+    cache.lru.front().dependencies.front().reset();
+    check(c, 4);
+    GGML_ASSERT(cache.captures == 4 && cache.uid_hits == 2 && cache.preflights == 7);
+    a.buffer.reset();
+    c.buffer.reset();
+    ggml_backend_synchronize(backend.get());
+    GGML_ASSERT(cache.by_uid.empty() && cache.lru.empty());
+}
+
+/**
+ * @brief Rebinds a row check when a new split includes an extra view node.
+ *
+ * @param device Device providing an isolated graph cache.
+ */
+static void test_uid_input_rebinding(ggml_backend_dev_t device) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(device, "graph=on"));
+    GGML_ASSERT(backend);
+    auto & cache = *context(backend.get()).graph_cache;
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * table = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 64, 2);
+    auto * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+    auto * view = ggml_view_2d(ctx.get(), table, 64, 2, table->nb[1], 0);
+    auto * out = ggml_get_rows(ctx.get(), view, ids);
+    auto * full = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(full, out);
+    auto * split = ggml_new_graph(ctx.get());
+    ggml_graph_add_node(split, out);
+    split->uid = 1;
+    full->uid = 2;
+    GGML_ASSERT(full->n_nodes == 2);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    GGML_ASSERT(buffer);
+    ggml_backend_buffer_clear(buffer.get(), 0);
+    for (auto * graph : { split, full, full }) {
+        GGML_ASSERT(ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS);
+    }
+    GGML_ASSERT(cache.captures == 1 && cache.hits == 2 && cache.uid_hits == 1 && cache.preflights == 2);
+    const int32_t invalid = 2;
+    ggml_backend_tensor_set(ids, &invalid, 0, sizeof(invalid));
+    GGML_ASSERT(ggml_backend_graph_compute(backend.get(), full) == GGML_STATUS_FAILED);
+    GGML_ASSERT(cache.launches == 3 && cache.preflights == 2);
 }
 
 static void test_replay(ggml_backend_t backend, ggml_backend_t cpu) {
@@ -1795,6 +1880,7 @@ static void test_event_failures(ggml_backend_t backend) {
     const auto record = cache.record_event;
     for (bool fail_create : { true, false }) {
         test_graph g(backend, true);
+        g.graph->uid = 1;
         values x{}, y{}, result{};
         x.fill(1);
         y.fill(2);
@@ -1809,7 +1895,7 @@ static void test_event_failures(ggml_backend_t backend) {
         }
         const size_t launches = cache.launches;
         GGML_ASSERT(ggml_backend_graph_compute_async(backend, g.graph) == GGML_STATUS_FAILED);
-        GGML_ASSERT(cache.launch_failed && cache.lru.empty() && !live.expired());
+        GGML_ASSERT(cache.launch_failed && cache.lru.empty() && cache.by_uid.empty() && !live.expired());
         GGML_ASSERT(ctx.inflight_graphs.size() == 1 && ctx.inflight.empty() && cache.launches == launches);
         ggml_backend_synchronize(backend);
         GGML_ASSERT(live.expired() && !cache.launch_failed);
@@ -1823,6 +1909,8 @@ static void test_event_failures(ggml_backend_t backend) {
 static void test_scheduler(ggml_backend_t backend, ggml_backend_t cpu) {
     auto & cache = *context(backend).graph_cache;
     const size_t launches = cache.launches;
+    const size_t uid_hits = cache.uid_hits;
+    const size_t preflights = cache.preflights;
     test_graph g(nullptr);
     ggml_backend_t backends[] = { backend, cpu };
     ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false));
@@ -1847,6 +1935,8 @@ static void test_scheduler(ggml_backend_t backend, ggml_backend_t cpu) {
         }
     }
     GGML_ASSERT(cache.launches == launches + 2);
+    GGML_ASSERT(cache.uid_hits == uid_hits + 1 && cache.preflights == preflights + 1);
+    GGML_ASSERT(cache.lru.front().uid && cache.lru.front().uid != g.graph->uid);
 }
 #endif
 
@@ -1878,6 +1968,8 @@ static void run(ggml_backend_dev_t device, ggml_backend_dev_t cpu_device) {
     test_workspace_lru(device);
     test_shared_workspace(device);
     test_alternating_replay(device);
+    test_uid_index(device);
+    test_uid_input_rebinding(device);
     test_replay(backend.get(), cpu.get());
     test_bindings(backend.get());
     test_retirement(device);

@@ -21,6 +21,7 @@
 #include <rt/interface_graph.h>
 
 #include <list>
+#include <unordered_map>
 #endif
 
 #include <array>
@@ -411,6 +412,14 @@ bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, const ggml_
 struct ggml_allspark_rope_inputs {
     std::vector<int32_t> positions;
     std::vector<float> factors;
+
+    /**
+     * @brief Compares the exact positions and factor bits baked into a capture.
+     */
+    bool matches(const ggml_allspark_rope_inputs & other) const {
+        return positions == other.positions && factors.size() == other.factors.size() &&
+            (factors.empty() || std::memcmp(factors.data(), other.factors.data(), factors.size() * sizeof(float)) == 0);
+    }
 };
 
 #ifdef GGML_ALLSPARK_USE_GRAPH
@@ -492,7 +501,18 @@ struct ggml_allspark_graph_resources {
     ~ggml_allspark_graph_resources();
 };
 
+// Metadata and no-op copies can separate the original and executable indices.
+struct ggml_allspark_graph_input {
+    int index;
+    size_t slot;
+    std::shared_ptr<const ggml_allspark_rope_inputs> rope_inputs;
+};
+
 struct ggml_allspark_graph {
+    uint64_t uid = 0;
+    const ggml_tensor * first_node = nullptr;
+    int n_nodes = 0;
+    std::vector<ggml_allspark_graph_input> inputs;
     std::vector<ggml_allspark_graph_node> nodes;
     std::vector<std::weak_ptr<void>> dependencies;
     std::shared_ptr<ggml_allspark_graph_resources> resources;
@@ -514,14 +534,8 @@ struct ggml_allspark_graph {
                 return false;
             }
             // Only uninterrupted launches can reuse the previous host snapshot.
-            if (b.rope_inputs) {
-                const auto & factors = b.rope_inputs->factors;
-                if (!a.rope_inputs || a.rope_inputs->positions != b.rope_inputs->positions ||
-                    a.rope_inputs->factors.size() != factors.size() ||
-                    (!factors.empty() && std::memcmp(a.rope_inputs->factors.data(), factors.data(),
-                                                    factors.size() * sizeof(float)) != 0)) {
-                    return false;
-                }
+            if (b.rope_inputs && (!a.rope_inputs || !a.rope_inputs->matches(*b.rope_inputs))) {
+                return false;
             }
             for (size_t j = 0; j < a.bindings.size(); ++j) {
                 const auto & x = a.bindings[j];
@@ -536,15 +550,21 @@ struct ggml_allspark_graph {
 };
 
 struct ggml_allspark_graph_cache {
+    using iterator = std::list<ggml_allspark_graph>::iterator;
+
     size_t capacity;
     int incompatible_node = -1;
     bool launch_failed = false;
     bool inputs_valid = false; // Only for uninterrupted replay of the same pending graph.
     ggml_allspark_graph_resources * preparing = nullptr;
     std::list<ggml_allspark_graph> lru;
+    std::unordered_map<uint64_t, iterator> by_uid;
+    std::vector<ggml_allspark_graph_input> inputs;
     std::vector<ggml_allspark_graph_request_node> scratch;
 
     size_t hits = 0;
+    size_t uid_hits = 0;
+    size_t preflights = 0;
     size_t captures = 0;
     size_t launches = 0;
     size_t bypasses = 0;
@@ -561,6 +581,26 @@ struct ggml_allspark_graph_cache {
     decltype(&rtEventRecord) record_event = rtEventRecord;
     decltype(&rtGraphInstantiate) instantiate = rtGraphInstantiate;
     decltype(&rtGraphLaunch) launch = rtGraphLaunch;
+
+    /**
+     * @brief Finds a live entry for a previously validated scheduler split.
+     */
+    iterator find_uid(const ggml_cgraph * graph);
+
+    /**
+     * @brief Associates the most recent successful submission with its split.
+     */
+    void bind_uid(const ggml_cgraph * graph);
+
+    /**
+     * @brief Removes an executable from both lookup structures.
+     */
+    iterator erase(iterator it) {
+        if (it->uid) {
+            by_uid.erase(it->uid);
+        }
+        return lru.erase(it);
+    }
 
     /**
      * @brief Collects the key for a compatible task before cache lookup.

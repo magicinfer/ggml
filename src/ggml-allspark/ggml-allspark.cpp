@@ -561,9 +561,10 @@ void ggml_allspark_synchronize(ggml_backend_allspark_context & ctx) {
     ctx.pool.trim(limit - std::min(limit, vmm.slot.capacity));
 #ifdef GGML_ALLSPARK_USE_GRAPH
     if (vmm.quarantined && ctx.graph_cache) {
-        ctx.graph_cache->lru.remove_if([&](const auto & entry) {
-            return entry.resources->workspace == &vmm.slot;
-        });
+        auto & cache = *ctx.graph_cache;
+        for (auto it = cache.lru.begin(); it != cache.lru.end();) {
+            it = it->resources->workspace == &vmm.slot ? cache.erase(it) : std::next(it);
+        }
     }
 #endif
     // Trim ordinary blocks first. Releasing a group can synchronize the device.
@@ -607,9 +608,11 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
 #ifdef GGML_ALLSPARK_USE_GRAPH
     if (ctx->graph_cache) {
         const auto & cache = *ctx->graph_cache;
-        GGML_LOG_DEBUG("AllSpark: graph[%d] hits=%zu captures=%zu launches=%zu bypasses=%zu evictions=%zu graph_bytes=%zu peak_graph_bytes=%zu\n",
+        GGML_LOG_DEBUG("AllSpark: graph[%d] hits=%zu captures=%zu launches=%zu bypasses=%zu evictions=%zu "
+                       "graph_bytes=%zu peak_graph_bytes=%zu uid_hits=%zu preflights=%zu\n",
                        ctx->device, cache.hits, cache.captures, cache.launches, cache.bypasses, cache.evictions,
-                       stats.graph_bytes, stats.peak_graph_bytes);
+                       stats.graph_bytes, stats.peak_graph_bytes, cache.uid_hits, cache.preflights);
+        ctx->graph_cache->by_uid.clear();
         ctx->graph_cache->lru.clear();
         ctx->graph_cache.reset();
     }
@@ -935,15 +938,80 @@ ggml_allspark_graph_resources::~ggml_allspark_graph_resources() {
 }
 
 /**
+ * @brief Checks buffer identity even when the allocator recycles a device address.
+ *
+ * @param entry Captured operations and their non-owning buffer tokens.
+ * @return True if any captured allocation has been released.
+ */
+static bool ggml_allspark_graph_expired(const ggml_allspark_graph & entry) {
+    return std::any_of(entry.dependencies.begin(), entry.dependencies.end(),
+        [](const auto & dependency) { return dependency.expired(); });
+}
+
+/**
+ * @brief Resolves a nonzero split UID without inspecting every executable node.
+ *
+ * @param graph Current scheduler split or direct submission.
+ * @return The live candidate, or the end iterator for full validation.
+ */
+ggml_allspark_graph_cache::iterator ggml_allspark_graph_cache::find_uid(const ggml_cgraph * graph) {
+    if (!graph->uid || graph->n_nodes <= 0 || lru.empty()) {
+        return lru.end();
+    }
+    auto it = lru.begin();
+    if (it->uid != graph->uid) {
+        const auto found = by_uid.find(graph->uid);
+        if (found == by_uid.end()) {
+            return lru.end();
+        }
+        it = found->second;
+    }
+    if (it->first_node != graph->nodes[0] || it->n_nodes != graph->n_nodes || ggml_allspark_graph_expired(*it)) {
+        return lru.end();
+    }
+    return it;
+}
+
+/**
+ * @brief Publishes one UID per executable after successful submission.
+ *
+ * @param graph Validated graph whose original node positions match inputs.
+ */
+void ggml_allspark_graph_cache::bind_uid(const ggml_cgraph * graph) {
+    if (!graph->uid) {
+        return;
+    }
+    auto & entry = lru.front();
+    if (entry.uid) {
+        by_uid.erase(entry.uid);
+        entry.uid = 0;
+    }
+    // A new RoPE snapshot can select a different executable for the same UID.
+    try {
+        auto [pos, inserted] = by_uid.try_emplace(graph->uid, lru.begin());
+        if (!inserted) {
+            pos->second->uid = 0;
+            pos->second = lru.begin();
+        }
+    } catch (const std::bad_alloc &) {
+        // The launch is already queued. Exact lookup remains available.
+        return;
+    }
+    entry.uid = graph->uid;
+    entry.first_node = graph->nodes[0];
+    entry.n_nodes = graph->n_nodes;
+    entry.inputs.swap(inputs);
+}
+
+/**
  * @brief Removes entries referencing released buffers from lookup.
  *
  * @param cache Cache belonging to the current stream.
  */
 static void ggml_allspark_graph_prune(ggml_allspark_graph_cache & cache) {
-    cache.lru.remove_if([](const auto & entry) {
-        return std::any_of(entry.dependencies.begin(), entry.dependencies.end(),
-            [](const auto & dependency) { return dependency.expired(); });
-    });
+    for (auto it = cache.lru.begin(); it != cache.lru.end();) {
+        it = ggml_allspark_graph_expired(*it) ? cache.erase(it) : std::next(it);
+    }
 }
 
 /**
@@ -1153,6 +1221,9 @@ void ggml_allspark_graph_cache::inspect(const ggml_tensor * dst, int index, ggml
 
     auto & request = scratch.emplace_back();
     request.index = index;
+    if (dst->op == GGML_OP_ROPE || dst->op == GGML_OP_GET_ROWS || dst->op == GGML_OP_SET_ROWS) {
+        inputs.push_back({ index, scratch.size() - 1, nullptr });
+    }
     auto & node = request.key;
     node.op = dst->op;
     node.route = route;
@@ -1351,127 +1422,74 @@ bool ggml_allspark_graph_launch(ggml_backend_allspark_context & ctx, ggml_allspa
 }
 
 /**
- * @brief Replays a matching graph or captures the current submission once.
+ * @brief Shares workspace checks, launch and retirement across both lookup paths.
  *
- * @param ctx Backend with a private cache on its selected device and stream.
- * @param graph Validated graph, borrowed only until this function returns.
- * @return No value permits eager dispatch. A failed launch is never retried.
+ * @param ctx Backend owning the cache and stream.
+ * @param graph Current split with validated inputs.
+ * @param it Cached executable or the end iterator to request capture.
+ * @param uid_hit True if the split already has a valid UID association.
+ * @return Submission status or no value for eager execution.
  */
-static std::optional<ggml_status> ggml_allspark_try_graph(ggml_backend_allspark_context & ctx, ggml_cgraph * graph) {
+static std::optional<ggml_status> ggml_allspark_graph_submit(ggml_backend_allspark_context & ctx, ggml_cgraph * graph,
+        ggml_allspark_graph_cache::iterator it, bool uid_hit) {
     auto & cache = *ctx.graph_cache;
-    GGML_ASSERT(ctx.stream == ctx.aclib.stream && ctx.stream == ctx.pool.stream && ctx.device == ctx.pool.device);
-    const bool uninterrupted = cache.inputs_valid;
-    cache.inputs_valid = false;
-    if (cache.incompatible_node >= 0) {
-        return std::nullopt;
-    }
-    if (cache.scratch.empty()) {
-        return GGML_STATUS_SUCCESS;
-    }
-    try {
-        ggml_allspark_graph_prune(cache);
-        // A pending launch owns its inputs until synchronization. Reuse the
-        // host input checks only across consecutive launches with no intervening writes.
-        const bool repeat = uninterrupted && !cache.lru.empty() && cache.lru.front().resources->pending &&
-            cache.lru.front().matches(cache.scratch);
-        if (!repeat) {
-            for (auto & request : cache.scratch) {
-                const bool rope = request.key.op == GGML_OP_ROPE;
-                if (!rope && request.key.op != GGML_OP_GET_ROWS && request.key.op != GGML_OP_SET_ROWS) {
-                    continue;
-                }
-                const auto * node = graph->nodes[request.index];
-                // Computed or recycled host inputs can only be read at the node itself.
-                for (int i = 1; i <= (rope && node->src[2] ? 2 : 1); ++i) {
-                    const auto * input = node->src[i];
-                    for (const auto & writer : cache.scratch) {
-                        const auto * out = graph->nodes[writer.index];
-                        if (ggml_allspark_ranges_overlap(input->data, ggml_nbytes(input), out->data, ggml_nbytes(out))) {
-                            return std::nullopt;
-                        }
-                    }
-                }
-                if (rope) {
-                    ggml_allspark_rope_plan plan;
-                    if (!ggml_allspark_prepare_rope(node, plan)) {
-                        return std::nullopt;
-                    }
-                    request.key.rope_inputs = ggml_allspark_read_rope_inputs(ctx, node, plan);
-                    if (!request.key.rope_inputs) {
-                        return GGML_STATUS_FAILED;
-                    }
-                    continue;
-                }
-                bool ordered;
-                if (!ggml_allspark_validate_rows(ctx, node, &ordered)) {
-                    return GGML_STATUS_FAILED;
-                }
-                if (ordered) {
-                    return std::nullopt;
-                }
-            }
+    ggml_allspark_pool_alloc borrow(ctx);
+    if (it != cache.lru.end()) {
+        const auto * workspace = it->resources->workspace;
+        if (workspace && (workspace->capacity < it->resources->workspace_peak ||
+            (workspace == &ctx.pool.vmm.slot && (ctx.pool.vmm.quarantined || ctx.pool.vmm.wait_failed)))) {
+            return std::nullopt;
         }
-        auto it = repeat ? cache.lru.begin() : std::find_if(cache.lru.begin(), cache.lru.end(), [&](const auto & entry) {
-            return entry.matches(cache.scratch);
-        });
-        ggml_allspark_pool_alloc borrow(ctx);
-        std::list<ggml_allspark_graph> candidate;
-        if (it != cache.lru.end()) {
-            const auto * workspace = it->resources->workspace;
-            if (workspace && (workspace->capacity < it->resources->workspace_peak ||
-                (workspace == &ctx.pool.vmm.slot && (ctx.pool.vmm.quarantined || ctx.pool.vmm.wait_failed)))) {
-                return std::nullopt;
-            }
-            const auto & blocks = it->resources->blocks;
-            GGML_ASSERT(&it->resources->pool == &ctx.pool);
-            if (std::any_of(blocks.begin(), blocks.end(), [](const auto * block) { return block->used; })) {
-                return std::nullopt;
-            }
-            candidate.splice(candidate.begin(), cache.lru, it);
-            ++cache.hits;
-        } else {
-            // Count each live executable once, including evicted launches.
-            const size_t remaining = 2 * cache.capacity - ctx.inflight_graphs.size();
-            if (!remaining) {
-                return std::nullopt;
-            }
-            if (cache.lru.size() >= remaining) {
-                const auto idle = [](const auto & item) { return !item.resources->pending; };
-                if ((size_t) std::count_if(cache.lru.begin(), cache.lru.end(), idle) >= remaining) {
-                    cache.lru.erase(std::next(std::find_if(cache.lru.rbegin(), cache.lru.rend(), idle)).base());
-                    ++cache.evictions;
-                }
-            }
-            auto & entry = candidate.emplace_back();
-            entry.resources = std::make_shared<ggml_allspark_graph_resources>(ctx.pool);
-            auto status = ggml_allspark_graph_prepare(ctx, graph, entry, borrow);
-            if (status != GGML_STATUS_SUCCESS) {
-                return status;
-            }
-            if (!ggml_allspark_graph_capture(ctx, *entry.resources)) {
-                return GGML_STATUS_FAILED;
-            }
-            ++cache.captures;
+        const auto & blocks = it->resources->blocks;
+        GGML_ASSERT(&it->resources->pool == &ctx.pool);
+        if (std::any_of(blocks.begin(), blocks.end(), [](const auto * block) { return block->used; })) {
+            return std::nullopt;
         }
-
-        if (!ggml_allspark_graph_launch(ctx, candidate.front(), borrow)) {
+        if (!ggml_allspark_graph_launch(ctx, *it, borrow)) {
+            cache.erase(it);
             return GGML_STATUS_FAILED;
         }
-        cache.inputs_valid = true;
+        cache.lru.splice(cache.lru.begin(), cache.lru, it);
+        ++cache.hits;
+        cache.uid_hits += uid_hit;
+    } else {
+        // Count each live executable once, including evicted launches.
+        const size_t remaining = 2 * cache.capacity - ctx.inflight_graphs.size();
+        if (!remaining) {
+            return std::nullopt;
+        }
+        if (cache.lru.size() >= remaining) {
+            const auto idle = [](const auto & item) { return !item.resources->pending; };
+            if ((size_t) std::count_if(cache.lru.begin(), cache.lru.end(), idle) >= remaining) {
+                cache.erase(std::next(std::find_if(cache.lru.rbegin(), cache.lru.rend(), idle)).base());
+                ++cache.evictions;
+            }
+        }
+        std::list<ggml_allspark_graph> candidate;
+        auto & entry = candidate.emplace_back();
+        entry.resources = std::make_shared<ggml_allspark_graph_resources>(ctx.pool);
+        auto status = ggml_allspark_graph_prepare(ctx, graph, entry, borrow);
+        if (status != GGML_STATUS_SUCCESS) {
+            return status;
+        }
+        if (!ggml_allspark_graph_capture(ctx, *entry.resources)) {
+            return GGML_STATUS_FAILED;
+        }
+        ++cache.captures;
+        if (!ggml_allspark_graph_launch(ctx, entry, borrow)) {
+            return GGML_STATUS_FAILED;
+        }
         cache.lru.splice(cache.lru.begin(), candidate);
         if (cache.lru.size() > cache.capacity) {
-            cache.lru.pop_back();
+            cache.erase(std::prev(cache.lru.end()));
             ++cache.evictions;
         }
-        return GGML_STATUS_SUCCESS;
-    } catch (const std::bad_alloc &) {
-        return GGML_STATUS_ALLOC_FAILED;
-    } catch (const std::exception & e) {
-        GGML_LOG_ERROR("AllSpark: graph execution failed on device %d: %s\n", ctx.device, e.what());
-    } catch (...) {
-        GGML_LOG_ERROR("AllSpark: graph execution failed on device %d\n", ctx.device);
     }
-    return GGML_STATUS_FAILED;
+    if (!uid_hit) {
+        cache.bind_uid(graph);
+    }
+    cache.inputs_valid = true;
+    return GGML_STATUS_SUCCESS;
 }
 #endif
 
@@ -1490,10 +1508,9 @@ static bool ggml_allspark_preflight(ggml_backend_t backend, ggml_cgraph * graph)
 #ifdef GGML_ALLSPARK_USE_GRAPH
     auto * cache = ctx.graph_cache.get();
     if (cache) {
-        if (cache->launch_failed) {
-            return false;
-        }
+        ++cache->preflights;
         cache->scratch.clear();
+        cache->inputs.clear();
         cache->incompatible_node = -1;
     }
 #endif
@@ -1542,6 +1559,128 @@ static bool ggml_allspark_preflight(ggml_backend_t backend, ggml_cgraph * graph)
     return true;
 }
 
+#ifdef GGML_ALLSPARK_USE_GRAPH
+/**
+ * @brief Reads only the inputs that affect capture or ordered row writes.
+ *
+ * @param ctx Owner of the stream and temporary input snapshots.
+ * @param graph Split with validated static bindings.
+ * @param uid_hit Whether the layout already passed the overlap check.
+ * @return Success, failure, or no value when eager execution is required.
+ */
+static std::optional<ggml_status> ggml_allspark_graph_check_inputs(ggml_backend_allspark_context & ctx,
+        const ggml_cgraph * graph, bool uid_hit) {
+    auto & cache = *ctx.graph_cache;
+    for (auto & input : cache.inputs) {
+        const auto * node = graph->nodes[input.index];
+        const bool rope = node->op == GGML_OP_ROPE;
+        if (!uid_hit) {
+            // Only a fresh layout needs the graph-wide alias check.
+            for (int i = 1; i <= (rope && node->src[2] ? 2 : 1); ++i) {
+                const auto * src = node->src[i];
+                for (const auto & writer : cache.scratch) {
+                    const auto * out = graph->nodes[writer.index];
+                    if (ggml_allspark_ranges_overlap(src->data, ggml_nbytes(src), out->data, ggml_nbytes(out))) {
+                        return std::nullopt;
+                    }
+                }
+            }
+        }
+        if (rope) {
+            ggml_allspark_rope_plan plan;
+            if (!ggml_allspark_prepare_rope(node, plan)) {
+                return std::nullopt;
+            }
+            input.rope_inputs = ggml_allspark_read_rope_inputs(ctx, node, plan);
+            if (!input.rope_inputs) {
+                return GGML_STATUS_FAILED;
+            }
+            continue;
+        }
+        bool ordered;
+        if (!ggml_allspark_validate_rows(ctx, node, &ordered)) {
+            return GGML_STATUS_FAILED;
+        }
+        if (ordered) {
+            return std::nullopt;
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+/**
+ * @brief Replays a validated split or falls back to exact matching and capture.
+ *
+ * @param backend Backend with a private cache on its selected device and stream.
+ * @param graph Submitted graph, borrowed only until this function returns.
+ * @return No value permits eager dispatch. A failed launch is never retried.
+ */
+static std::optional<ggml_status> ggml_allspark_try_graph(ggml_backend_t backend, ggml_cgraph * graph) {
+    auto & ctx = *(ggml_backend_allspark_context *) backend->context;
+    auto & cache = *ctx.graph_cache;
+    GGML_ASSERT(ctx.stream == ctx.aclib.stream && ctx.stream == ctx.pool.stream && ctx.device == ctx.pool.device);
+    if (cache.launch_failed) {
+        return GGML_STATUS_FAILED;
+    }
+    const bool uninterrupted = cache.inputs_valid && !cache.lru.empty() && cache.lru.front().resources->pending;
+    cache.inputs_valid = false;
+    auto it = cache.find_uid(graph);
+    const bool uid_hit = it != cache.lru.end();
+    if (!uid_hit) {
+        if (!ggml_allspark_preflight(backend, graph)) {
+            return GGML_STATUS_FAILED;
+        }
+        if (cache.incompatible_node >= 0) {
+            return std::nullopt;
+        }
+        if (cache.scratch.empty()) {
+            return GGML_STATUS_SUCCESS;
+        }
+        const bool repeat = uninterrupted && !ggml_allspark_graph_expired(cache.lru.front()) &&
+            cache.lru.front().matches(cache.scratch);
+        ggml_allspark_graph_prune(cache);
+        if (repeat) {
+            return ggml_allspark_graph_submit(ctx, graph, cache.lru.begin(), false);
+        }
+    } else {
+        if (it->inputs.empty() || (uninterrupted && it == cache.lru.begin())) {
+            return ggml_allspark_graph_submit(ctx, graph, it, true);
+        }
+        // Input reads can wait on the stream and prune the LRU.
+        cache.inputs = it->inputs;
+    }
+    if (auto status = ggml_allspark_graph_check_inputs(ctx, graph, uid_hit); status != GGML_STATUS_SUCCESS) {
+        return status;
+    }
+    if (uid_hit) {
+        it = cache.find_uid(graph);
+        const auto matches = [&](const auto & input) {
+            const auto & saved = it->nodes[input.slot].rope_inputs;
+            return !input.rope_inputs || (saved && saved->matches(*input.rope_inputs));
+        };
+        if (it != cache.lru.end() && std::all_of(cache.inputs.begin(), cache.inputs.end(), matches)) {
+            return ggml_allspark_graph_submit(ctx, graph, it, true);
+        }
+        // Reuse the fresh RoPE snapshots for exact lookup without another device read.
+        auto inputs = std::move(cache.inputs);
+        if (!ggml_allspark_preflight(backend, graph)) {
+            return GGML_STATUS_FAILED;
+        }
+        if (cache.incompatible_node >= 0) {
+            return std::nullopt;
+        }
+        cache.inputs = std::move(inputs);
+    }
+    for (auto & input : cache.inputs) {
+        cache.scratch[input.slot].key.rope_inputs = std::move(input.rope_inputs);
+    }
+    it = std::find_if(cache.lru.begin(), cache.lru.end(), [&](const auto & entry) {
+        return entry.matches(cache.scratch);
+    });
+    return ggml_allspark_graph_submit(ctx, graph, it, false);
+}
+#endif
+
 /**
  * @brief Submits a ggml computation graph to the AllSpark backend stream.
  *
@@ -1559,23 +1698,26 @@ static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backe
     }
     ++ctx.pool.graph_id;
     try {
-        if (!ggml_allspark_preflight(backend, graph)) {
+#ifdef GGML_ALLSPARK_USE_GRAPH
+        if (ctx.graph_cache) {
+            if (auto status = ggml_allspark_try_graph(backend, graph)) {
+                return *status;
+            }
+            ++ctx.graph_cache->bypasses;
+        }
+#endif
+        if (!ctx.graph_cache && !ggml_allspark_preflight(backend, graph)) {
             return GGML_STATUS_FAILED;
         }
     } catch (const std::bad_alloc &) {
         return GGML_STATUS_ALLOC_FAILED;
     } catch (const std::exception & e) {
-        GGML_LOG_ERROR("AllSpark: graph preflight failed on device %d: %s\n", ctx.device, e.what());
+        GGML_LOG_ERROR("AllSpark: graph execution failed on device %d: %s\n", ctx.device, e.what());
+        return GGML_STATUS_FAILED;
+    } catch (...) {
+        GGML_LOG_ERROR("AllSpark: graph execution failed on device %d\n", ctx.device);
         return GGML_STATUS_FAILED;
     }
-#ifdef GGML_ALLSPARK_USE_GRAPH
-    if (ctx.graph_cache) {
-        if (auto status = ggml_allspark_try_graph(ctx, graph)) {
-            return *status;
-        }
-        ++ctx.graph_cache->bypasses;
-    }
-#endif
     for (int i = 0; i < graph->n_nodes; i++) {
         ggml_tensor * node = graph->nodes[i];
         if (!ggml_allspark_should_compute(node)) {

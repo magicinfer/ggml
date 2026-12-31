@@ -288,6 +288,8 @@ void test_graphs(ggml_backend_allspark_context & ctx, const matrix_case & a, con
     lru.push_back(std::move(first));
     lru.push_back(std::move(second));
     lru.pop_back(); // Eviction while the second launch is pending.
+    lru.front().uid = 1;
+    ctx.graph_cache->by_uid.emplace(1, lru.begin());
     ctx.pool.cache_limit = page;
     GGML_ASSERT(vmm.slot.graph_refs == 2);
     ggml_allspark_synchronize(ctx);
@@ -300,9 +302,9 @@ void test_graphs(ggml_backend_allspark_context & ctx, const matrix_case & a, con
         GGML_ASSERT(vmm.borrow(3 * page, ctx.stream) == workspace::VMM_FAILED);
         GGML_ASSERT(vmm.quarantined && !vmm.release() && lru.size() == 1);
         ggml_allspark_synchronize(ctx);
-        GGML_ASSERT(lru.empty() && !vmm.provider && !vmm.slot.data);
+        GGML_ASSERT(lru.empty() && ctx.graph_cache->by_uid.empty() && !vmm.provider && !vmm.slot.data);
     } else {
-        lru.clear();
+        ctx.graph_cache->erase(lru.begin());
     }
     GGML_ASSERT(!vmm.graph_bytes());
 }

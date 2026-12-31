@@ -26,6 +26,8 @@ static void test_replay(ggml_backend_t backend, ggml_backend_t eager, ggml_conte
     const size_t captures = cache.captures;
     const size_t hits = cache.hits;
     const size_t bypasses = cache.bypasses;
+    const size_t uid_hits = cache.uid_hits;
+    const size_t preflights = cache.preflights;
     const char * name = ggml_op_desc(output);
     std::fprintf(stderr, "AllSpark graph: %s begin\n", name);
     GGML_ASSERT(ggml_backend_supports_op(backend, output));
@@ -102,6 +104,10 @@ static void test_replay(ggml_backend_t backend, ggml_backend_t eager, ggml_conte
     GGML_ASSERT(output->op == GGML_OP_FILL || output->op == GGML_OP_ARANGE || expected[0] != expected[1]);
 
     constexpr size_t rounds = 8;
+    const bool dynamic = output->op == GGML_OP_ROPE || output->op == GGML_OP_GET_ROWS || output->op == GGML_OP_SET_ROWS;
+    if (dynamic) {
+        graph->uid = 1;
+    }
     std::vector<bytes> results(rounds, bytes(size));
     for (size_t i = 0; i < rounds; ++i) {
         ggml_backend_tensor_set_async(backend, input, data[i % 2].data(), 0, ggml_nbytes(input));
@@ -149,6 +155,12 @@ static void test_replay(ggml_backend_t backend, ggml_backend_t eager, ggml_conte
     }
     state.synchronize_stream = wait;
     const size_t variants = output->op == GGML_OP_ROPE && input != output->src[0] ? 2 : 1;
+    if (dynamic) {
+        const size_t full_checks = variants == 2 ? rounds : 1;
+        GGML_ASSERT(cache.preflights == preflights + full_checks);
+        GGML_ASSERT(cache.uid_hits == uid_hits + rounds + burst - full_checks);
+        GGML_ASSERT(cache.by_uid.size() == 1 && cache.by_uid.at(graph->uid) == cache.lru.begin());
+    }
     GGML_ASSERT(state.inflight_graphs.size() == 1 && cache.captures == captures + variants);
     GGML_ASSERT(cache.bypasses == bypasses && cache.hits == hits + rounds + burst - variants);
     ggml_backend_synchronize(backend);
@@ -409,6 +421,7 @@ static void test_temporary_reuse() {
     ggml_tensor * outputs[2];
     for (int i = 0; i < 2; ++i) {
         graphs[i] = ggml_new_graph(ctx.get());
+        graphs[i]->uid = i + 1;
         // The second graph must not synchronize to read fresh indices before eviction.
         auto * input = i == 0 ? ggml_get_rows(ctx.get(), table, ids) :
             ggml_cast(ctx.get(), ggml_view_2d(ctx.get(), table, 32, 2, table->nb[1], 2 * table->nb[1]), GGML_TYPE_F32);
@@ -435,6 +448,7 @@ static void test_temporary_reuse() {
         }
     }
     GGML_ASSERT(cache.captures == 2 && cache.hits == 6 && cache.evictions == 1);
+    GGML_ASSERT(cache.uid_hits == 6 && cache.by_uid.size() == 1 && !cache.by_uid.count(1));
     GGML_ASSERT(state.inflight_graphs.size() == 2 && state.pool.blocks.size() >= 3);
     // GET_ROWS gathers packed rows before decoding. CPY decodes directly,
     // so only blocks actually borrowed by both graphs have two references.
@@ -459,7 +473,7 @@ static void test_temporary_reuse() {
     }
     buffer.reset();
     ggml_backend_synchronize(backend.get());
-    GGML_ASSERT(cache.lru.empty() && state.pool.blocks.empty() && !state.pool.stats.graph_bytes);
+    GGML_ASSERT(cache.lru.empty() && cache.by_uid.empty() && state.pool.blocks.empty() && !state.pool.stats.graph_bytes);
     std::puts("AllSpark graph: batched decode, conversion and in-flight eviction passed");
 }
 
