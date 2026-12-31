@@ -136,6 +136,7 @@ write_allspark_env_source() {
 unset ALLSPARK_USE_INFER_RUNTIME
 export ALLSPARK_PLATFORM=$(printf '%q' "$platform")
 export TARGET_NPU_VERSION=$(printf '%q' "$npu")
+export RUNTIME_LOG_LEVEL="\${RUNTIME_LOG_LEVEL:-0}"
 export ALLSPARK_RUNTIME_ROOT=$(printf '%q' "$runtime_root")
 export ALLSPARK_INCLUDE_DIR="\$ALLSPARK_RUNTIME_ROOT/output/inc"
 export ALLSPARK_ACLIB_ROOT=$(printf '%q' "$aclib_root")
